@@ -1,5 +1,7 @@
 (import (chezscheme) (test) (net) (net unix))
 
+(include "build/net/layout.ss")
+
 (define folder
   (let ([f (format "~a/chez-net-stream-~a" (or (getenv "TMPDIR") "/tmp") (get-process-id))])
     (mkdir f)
@@ -7,8 +9,6 @@
 
 (define (in-folder name) (string-append folder "/" name))
 
-;; A test of what only some systems' Unix sockets have reports itself
-;; skipped on the others.
 (define-syntax test-with
   (syntax-rules ()
     [(_ (feature ...) name body ...)
@@ -44,8 +44,19 @@
     (let ([d (time-difference (current-time 'time-monotonic) start)])
       (+ (time-second d) (/ (time-nanosecond d) 1e9)))))
 
-;; Lets a thread reach its blocking call before the test acts on it.
-(define (pause) (sleep (make-time 'time-duration 100000000 0)))
+(define (start-operation start wait)
+  (let ([mutex (make-mutex)] [ready (make-condition)] [started? #f])
+    (with-mutex mutex
+      (let ([thread (fork-thread
+                      (lambda ()
+                        (with-mutex mutex
+                          (start)
+                          (set! started? #t)
+                          (condition-signal ready))
+                        (wait)))])
+        (let await ()
+          (unless started? (condition-wait ready mutex) (await)))
+        thread))))
 
 (test "unix-listen and unix-connect: lines go both ways through textual ports"
   (let* ([path (in-folder "echo")] [server (unix-listen path)] [client (unix-connect path)]
@@ -199,10 +210,9 @@
 
 (test "socket-shutdown! from another thread wakes a thread blocked in accept and one blocked in a port read"
   (let* ([path (in-folder "wake")] [server (unix-listen path)] [accept-result #f])
-    (let ([acceptor (fork-thread
+    (let ([acceptor (start-operation void
                       (lambda ()
                         (set! accept-result (errno-raised (socket-accept server)))))])
-      (pause)
       (socket-shutdown! server)
       (thread-join acceptor)
       (check-equal? 'einval accept-result))
@@ -210,12 +220,11 @@
     (delete-file path))
   (let-values ([(a b) (unix-socket-pair (unix-socket-type stream))])
     (let* ([read-result #f]
-           [reader (fork-thread
+           [reader (start-operation void
                      (lambda ()
                        (let ([in (socket-input-port a)])
                          (set! read-result (get-u8 in))
                          (close-port in))))])
-      (pause)
       (socket-shutdown! a)
       (thread-join reader)
       (check (eof-object? read-result)))
@@ -225,10 +234,10 @@
 (test "socket-shutdown! wakes a thread blocked in a send to a peer that reads nothing"
   (let-values ([(a b) (unix-socket-pair (unix-socket-type stream))])
     (let* ([result #f]
-           [sender (fork-thread
+           [sender (start-operation void
                      (lambda ()
                        (set! result (errno-raised (socket-send a (make-bytevector (* 8 1024 1024) 1))))))])
-      (pause)
+      (check (socket-wait-input b 2))
       (check-equal? #f result)
       (socket-shutdown! a)
       (thread-join sender)
@@ -240,11 +249,10 @@
   (let* ([path (in-folder "collect")] [server (unix-listen path)])
     (let-values ([(a b) (unix-socket-pair (unix-socket-type stream))]
                  [(x y) (unix-socket-pair (unix-socket-type datagram))])
-      (let ([blocked (list (fork-thread (lambda () (errno-raised (socket-accept server))))
-                           (fork-thread (lambda () (let ([in (socket-input-port a)]) (get-u8 in) (close-port in))))
-                           (fork-thread (lambda () (socket-receive b 10)))
-                           (fork-thread (lambda () (socket-wait-input x #f))))])
-        (pause)
+      (let ([blocked (list (start-operation void (lambda () (errno-raised (socket-accept server))))
+                           (start-operation void (lambda () (let ([in (socket-input-port a)]) (get-u8 in) (close-port in))))
+                           (start-operation void (lambda () (socket-receive b 10)))
+                           (start-operation void (lambda () (socket-wait-input x #f))))])
         (check (< (elapsed (lambda () (collect-rendezvous) (collect-rendezvous))) 0.5))
         (socket-shutdown! server)
         (socket-shutdown! a)
@@ -372,7 +380,7 @@
 
 (load-shared-object #f)
 (define fcntl (foreign-procedure (__varargs_after 2) "fcntl" (int int int) int))
-(define (close-on-exec? fd) (= 1 (fxand 1 (fcntl fd 1 0))))
+(define (close-on-exec? fd) (fxlogtest fd-cloexec (fcntl fd f-getfd 0)))
 
 (test "every descriptor the library makes is close-on-exec: sockets, accepted sockets, pairs and port copies"
   (let* ([path (in-folder "cloexec")] [server (unix-listen path)] [client (unix-connect path)]
@@ -447,33 +455,27 @@
 
 (define pthread-self (foreign-procedure "pthread_self" () unsigned-long))
 (define pthread-kill (foreign-procedure "pthread_kill" (unsigned-long int) int))
-;; SIGUSR1 is 10 on Linux and 30 on macOS.
-(define sigusr1 (if (memq (machine-type) '(ta6osx tarm64osx)) 30 10))
 
 (test "a signal reaching a thread in socket-wait-input or socket-receive does not end the call"
   (register-signal-handler sigusr1 (lambda (signal) (void)))
   (let-values ([(a b) (unix-socket-pair (unix-socket-type stream))])
     (let* ([thread-id #f] [result 'waiting]
-           [waiter (fork-thread
-                     (lambda ()
-                       (set! thread-id (pthread-self))
-                       (set! result (socket-wait-input a #f))))])
-      (pause)
+           [waiter (start-operation
+                     (lambda () (set! thread-id (pthread-self)))
+                     (lambda () (set! result (socket-wait-input a #f))))])
       (check-equal? 0 (pthread-kill thread-id sigusr1))
-      (pause)
+      (collect-rendezvous)
       (check-equal? 'waiting result)
       (socket-send b (bytevector 1))
       (thread-join waiter)
       (check-equal? #t result))
     (socket-receive a 1)
     (let* ([thread-id #f] [result 'waiting]
-           [receiver (fork-thread
-                       (lambda ()
-                         (set! thread-id (pthread-self))
-                         (set! result (socket-receive a 10))))])
-      (pause)
+           [receiver (start-operation
+                       (lambda () (set! thread-id (pthread-self)))
+                       (lambda () (set! result (socket-receive a 10))))])
       (check-equal? 0 (pthread-kill thread-id sigusr1))
-      (pause)
+      (collect-rendezvous)
       (check-equal? 'waiting result)
       (socket-send b (bytevector 2))
       (thread-join receiver)

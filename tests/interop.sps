@@ -1,5 +1,11 @@
 (import (chezscheme) (net) (net tcp) (net unix) (net resolve))
 
+;; A broken connection must not kill even a process that does not use
+;; Chez's default disposition for SIGPIPE.
+(let ()
+  (include "build/net/layout.ss")
+  ((foreign-procedure "signal" (int uptr) uptr) sigpipe sig-default))
+
 (define (announce host port)
   (printf "~a ~a\n" host port)
   (flush-output-port (current-output-port)))

@@ -1,5 +1,7 @@
 (import (chezscheme) (test) (net) (net unix))
 
+(include "build/net/layout.ss")
+
 (define folder
   (let ([f (format "~a/chez-net-messages-~a" (or (getenv "TMPDIR") "/tmp") (get-process-id))])
     (mkdir f)
@@ -7,8 +9,6 @@
 
 (define (in-folder name) (string-append folder "/" name))
 
-;; A test of what only some systems' Unix sockets have reports itself
-;; skipped on the others.
 (define-syntax test-with
   (syntax-rules ()
     [(_ (feature ...) name body ...)
@@ -105,7 +105,7 @@
 
 (load-shared-object #f)
 (define fcntl (foreign-procedure (__varargs_after 2) "fcntl" (int int int) int))
-(define (close-on-exec? fd) (= 1 (fxand 1 (fcntl fd 1 0))))
+(define (close-on-exec? fd) (fxlogtest fd-cloexec (fcntl fd f-getfd 0)))
 
 (define (receive-message s size)
   (let ([m (unix-socket-receive-message s size)])
@@ -345,8 +345,6 @@
 
 (define pthread-self (foreign-procedure "pthread_self" () unsigned-long))
 (define pthread-kill (foreign-procedure "pthread_kill" (unsigned-long int) int))
-;; SIGUSR2 is 12 on Linux and 31 on macOS.
-(define sigusr2 (if (memq (machine-type) '(ta6osx tarm64osx)) 31 12))
 (define (open-descriptor-count) (length (directory-list "/dev/fd")))
 
 ;; The README's remedy for the window in which an escaping handler can lose
@@ -360,19 +358,16 @@
                [received #f]
                [sender (fork-thread
                          (lambda ()
-                           (sleep (make-time 'time-duration 20000000 0))
-                           (unix-socket-send-message a (bytevector 1) (list (port-file-descriptor file)))
-                           (pthread-kill main sigusr2)))])
+                           (socket-receive a 1)
+                           (pthread-kill main sigusr2)
+                           (unix-socket-send-message a (bytevector 1) (list (port-file-descriptor file)))))])
           (check-equal? 'stop
             (guard (c [(eq? c 'stop) c])
               (with-interrupts-disabled
+                (socket-send b #vu8(0))
                 (set! received (unix-socket-receive-message b 10)))
-              ;; A slow machine may take a while to deliver the signal.
-              (let wait ([tries 0])
-                (when (fx< tries 500)
-                  (sleep (make-time 'time-duration 10000000 0))
-                  (wait (fx+ tries 1))))
-              'no-signal))
+              ;; Chez handles a pending signal at a procedure call boundary.
+              (let wait () (wait))))
           (thread-join sender)
           (check (unix-message? received))
           (for-each (lambda (fd) (close-port (open-fd-output-port fd))) (unix-message-descriptors received))

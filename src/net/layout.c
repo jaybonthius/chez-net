@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <signal.h>
 #include <limits.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -540,6 +541,10 @@ int main(void)
     CONSTANT("shut-rd", SHUT_RD);
     CONSTANT("shut-wr", SHUT_WR);
     CONSTANT("shut-rdwr", SHUT_RDWR);
+    CONSTANT("sigusr1", SIGUSR1);
+    CONSTANT("sigusr2", SIGUSR2);
+    CONSTANT("sigpipe", SIGPIPE);
+    CONSTANT("sig-default", SIG_DFL);
     CONSTANT("f-getfd", F_GETFD);
     CONSTANT("f-setfd", F_SETFD);
     CONSTANT("f-getfl", F_GETFL);
