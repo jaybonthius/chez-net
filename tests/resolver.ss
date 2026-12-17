@@ -1,4 +1,6 @@
-(import (chezscheme) (test) (net))
+(import (chezscheme) (net))
+
+(include "tests/progress.ss")
 
 ;; Only the TCP bindings should see the controlled getaddrinfo instead of libc.
 (assert (not (socket? #f)))

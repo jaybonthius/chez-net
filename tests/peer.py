@@ -20,6 +20,7 @@ def endpoint(child):
 
 
 def compare(family, host, path):
+    print(f'RUN tests/interop.sps ({host})', flush=True)
     addresses = [ai[4][0] for ai in socket.getaddrinfo(
         'localhost', 0, socket.AF_UNSPEC, socket.SOCK_STREAM, socket.IPPROTO_TCP)]
     with socket.socket(family) as server, socket.socket(socket.AF_UNIX) as unix:

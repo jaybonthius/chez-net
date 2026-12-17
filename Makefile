@@ -49,12 +49,13 @@ consumer:
 	cd build/consumer && $(CAP) $(SCHEME) --libdirs build/obj/src --script ../../tests/consumer.ss
 
 $(TESTS:%=run/%): run/%: build
-	@err=$$(mktemp); \
+	@echo "RUN $*"
+	@err=$$(mktemp) || exit 1; \
 	$(CAP) env SCHEME=$(SCHEME) $(SCHEME) --libdirs '$(LIBDIRS)' \
-	  $(if $(filter %.ss,$*),--script $*,--program ./$(OBJ)/$(*:.sps=.so)) 2> $$err; \
-	status=$$?; cat $$err >&2; \
-	if [ $$status -ne 0 ] || [ -s $$err ]; then rm -f $$err; echo "FAIL $*" >&2; exit 1; fi; \
-	rm -f $$err
+	  $(if $(filter %.ss,$*),--script $*,--program ./$(OBJ)/$(*:.sps=.so)) 2> "$$err"; \
+	status=$$?; cat "$$err" >&2; \
+	if [ $$status -ne 0 ] || [ -s "$$err" ]; then rm -f "$$err"; echo "FAIL $*" >&2; exit 1; fi; \
+	rm -f "$$err"
 
 clean:
 	rm -rf build

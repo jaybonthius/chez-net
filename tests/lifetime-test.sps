@@ -1,4 +1,6 @@
-(import (chezscheme) (test) (net) (net unix))
+(import (chezscheme) (net) (net unix))
+
+(include "tests/progress.ss")
 
 (define (open-descriptor-count) (length (directory-list "/dev/fd")))
 

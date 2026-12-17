@@ -1,4 +1,6 @@
-(import (chezscheme) (test) (net) (net unix))
+(import (chezscheme) (net) (net unix))
+
+(include "tests/progress.ss")
 
 (define folder
   (let ([f (format "~a/chez-net-errors-~a" (or (getenv "TMPDIR") "/tmp") (get-process-id))])

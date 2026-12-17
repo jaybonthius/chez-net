@@ -1,4 +1,6 @@
-(import (chezscheme) (test) (net) (net unix))
+(import (chezscheme) (net) (net unix))
+
+(include "tests/progress.ss")
 
 (include "build/net/layout.ss")
 

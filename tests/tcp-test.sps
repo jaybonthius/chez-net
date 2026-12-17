@@ -1,4 +1,6 @@
-(import (chezscheme) (test) (net) (net unix) (net tcp))
+(import (chezscheme) (net) (net unix) (net tcp))
+
+(include "tests/progress.ss")
 
 (define (local s) (call-with-values (lambda () (tcp-socket-address s)) list))
 (define (peer s) (call-with-values (lambda () (tcp-socket-peer-address s)) list))

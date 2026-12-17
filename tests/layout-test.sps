@@ -1,4 +1,6 @@
-(import (chezscheme) (test))
+(import (chezscheme))
+
+(include "tests/progress.ss")
 
 (define-record-type system-layout
   (fields constants sockaddr messages control peer errnos features))
