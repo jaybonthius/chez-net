@@ -2,6 +2,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <limits.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -477,6 +478,17 @@ static void errno_names(void)
 
 int main(void)
 {
+    CONSTANT("largest-backlog", INT_MAX);
+    CONSTANT("ecanceled", ECANCELED);
+    CONSTANT("etimedout", ETIMEDOUT);
+    CONSTANT("epipe", EPIPE);
+    CONSTANT("eagain", EAGAIN);
+    CONSTANT("ewouldblock", EWOULDBLOCK);
+    CONSTANT("msg-dontwait", MSG_DONTWAIT);
+    CONSTANT("poll-size", sizeof(struct pollfd));
+    OFFSET("poll-fd", struct pollfd, fd);
+    OFFSET("poll-events", struct pollfd, events);
+    OFFSET("poll-revents", struct pollfd, revents);
     CONSTANT("af-unix", AF_UNIX);
     CONSTANT("sock-stream", SOCK_STREAM);
     CONSTANT("sock-dgram", SOCK_DGRAM);

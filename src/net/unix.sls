@@ -18,9 +18,12 @@
   (define (unix-socket? s)
     (and (socket? s) (fx= (socket-family s) af-unix)))
 
-  (define (check-unix who s)
-    (unless (unix-socket? s) (assertion-violation who "not a Unix socket" s))
-    (check-open who s))
+  (define-syntax with-unix
+    (syntax-rules ()
+      [(_ who s body ...)
+       (begin
+         (unless (unix-socket? s) (assertion-violation who "not a Unix socket" s))
+         (with-socket who s body ...))]))
 
   (define-enumeration unix-socket-type (stream datagram seqpacket) unix-socket-types)
 
@@ -41,7 +44,6 @@
     (sealed #t)
     (fields data descriptors sender credentials truncated?))
 
-  (define c-socketpair (foreign-procedure __errno "socketpair" (int int int u8*) int))
   (define c-sendmsg (foreign-procedure __collect_safe __errno "sendmsg" (int uptr int) ssize_t))
   (define c-recvmsg (foreign-procedure __collect_safe __errno "recvmsg" (int uptr int) ssize_t))
   (define no-credentials #xFFFFFFFF)
@@ -165,20 +167,20 @@
         (values a b))))
 
   (define (unix-socket-bind! s address)
-    (check-unix 'unix-socket-bind! s)
-    (let-values ([(sa sa-length) (address->sockaddr 'unix-socket-bind! address)])
-      (let-values ([(result errno) (with-locked ([sa-address sa])
-                                     (c-bind (socket-fd s) sa-address sa-length))])
-        (when (fx< result 0) (address-error 'unix-socket-bind! address errno)))))
+    (with-unix 'unix-socket-bind! s
+      (let-values ([(sa sa-length) (address->sockaddr 'unix-socket-bind! address)])
+        (let-values ([(result errno) (with-locked ([sa-address sa])
+                                       (c-bind (socket-fd s) sa-address sa-length))])
+          (when (fx< result 0) (address-error 'unix-socket-bind! address errno))))))
 
   (define (unix-socket-connect! s address)
-    (check-unix 'unix-socket-connect! s)
-    (let-values ([(sa sa-length) (address->sockaddr 'unix-socket-connect! (check-address 'unix-socket-connect! address))])
-      (let-values ([(result errno) (call-retrying-interrupted
-                                     (lambda ()
-                                       (with-locked ([sa-address sa])
-                                         (c-connect (socket-fd s) sa-address sa-length))))])
-        (when (fx< result 0) (address-error 'unix-socket-connect! address errno)))))
+    (with-unix 'unix-socket-connect! s
+      (let-values ([(sa sa-length) (address->sockaddr 'unix-socket-connect! (check-address 'unix-socket-connect! address))])
+        (let-values ([(result errno) (call-retrying-interrupted
+                                       (lambda ()
+                                         (with-locked ([sa-address sa])
+                                           (c-connect (socket-fd s) sa-address sa-length))))])
+          (when (fx< result 0) (address-error 'unix-socket-connect! address errno))))))
 
   (define (check-address who address)
     (when (empty-address? address)
@@ -203,15 +205,15 @@
 
   (define (unix-socket-send-to s bv address)
     (define who 'unix-socket-send-to)
-    (check-unix who s)
-    (check-bytevector who bv)
-    (let*-values ([(sa length) (address->sockaddr who (check-address who address))]
-                  [(n errno) (call-retrying-interrupted
-                               (lambda ()
-                                 (with-locked ([base bv] [dest sa])
-                                   (c-sendto (socket-fd s) base (bytevector-length bv) msg-nosignal dest length))))])
-      (when (fx< n 0) (address-error who address errno))
-      (when (fx< n (bytevector-length bv)) (send-bytes who s bv n))))
+    (with-unix who s
+      (check-bytevector who bv)
+      (let*-values ([(sa length) (address->sockaddr who (check-address who address))]
+                    [(n errno) (call-retrying-interrupted
+                                 (lambda ()
+                                   (with-locked ([base bv] [dest sa])
+                                     (c-sendto (socket-fd s) base (bytevector-length bv) msg-nosignal dest length))))])
+        (when (fx< n 0) (address-error who address errno))
+        (when (fx< n (bytevector-length bv)) (send-bytes who s bv n #f #f)))))
 
   (define (receive-into who s size)
     (let ([bv (make-bytevector size)] [sa (make-bytevector sockaddr-size)] [sa-length (make-length-cell sockaddr-size)])
@@ -223,9 +225,9 @@
         (values (received s bv n) (sockaddr->address sa (bytevector-u32-native-ref sa-length 0))))))
 
   (define (unix-socket-receive-from s size)
-    (check-unix 'unix-socket-receive-from s)
-    (check-size 'unix-socket-receive-from size)
-    (receive-into 'unix-socket-receive-from s size))
+    (with-unix 'unix-socket-receive-from s
+      (check-size 'unix-socket-receive-from size)
+      (receive-into 'unix-socket-receive-from s size)))
 
   ;; One bytevector holds the msghdr, its iovec, the control buffer and the
   ;; sender's address, so one lock covers every pointer the call follows.
@@ -256,39 +258,39 @@
 
   (define (send-message s bv descriptors address)
     (define who 'unix-socket-send-message)
-    (check-unix who s)
-    (check-bytevector who bv)
-    (unless (and (list? descriptors) (for-all (lambda (fd) (and (fixnum? fd) (fx>= fd 0))) descriptors))
-      (assertion-violation who "not a list of file descriptors" descriptors))
-    (unless (fx<= (length descriptors) max-descriptors)
-      (assertion-violation who "more than 253 descriptors" descriptors))
-    ;; A stream socket sends no control message with no data.
-    (when (and (eq? (socket-type s) 'stream) (fxzero? (bytevector-length bv)) (pair? descriptors))
-      (assertion-violation who "a stream socket needs at least one byte to carry descriptors" bv))
-    (let*-values ([(sa sa-length) (if address (address->sockaddr who address) (values #f 0))]
-                  [(data-length) (fx* 4 (length descriptors))]
-                  [(control-size) (if (null? descriptors) 0 (cmsg-align (fx+ cmsg-data-offset data-length)))]
-                  [(message) (message-buffer control-size)])
-      (when sa (bytevector-copy! sa 0 message (name-offset control-size) sockaddr-size))
-      (unless (null? descriptors)
-        (let ([at control-offset])
-          (bytevector-uint-set! message (fx+ at cmsg-length) (fx+ cmsg-data-offset data-length) (native-endianness)
-            cmsg-length-size)
-          (bytevector-s32-native-set! message (fx+ at cmsg-level) sol-socket)
-          (bytevector-s32-native-set! message (fx+ at cmsg-type) scm-rights)
-          (let loop ([fds descriptors] [at (fx+ at cmsg-data-offset)])
-            (unless (null? fds)
-              (bytevector-s32-native-set! message at (car fds))
-              (loop (cdr fds) (fx+ at 4))))))
-      (let-values ([(n errno) (call-retrying-interrupted
-                                (lambda ()
-                                  (with-locked ([base message] [data-address bv])
-                                    (fill-message! base data-address (bytevector-length bv) control-size sa-length)
-                                    (c-sendmsg (socket-fd s) base msg-nosignal))))])
-        (when (fx< n 0)
-          (if address (address-error who address errno) (system-error who errno (list s))))
-        (when (fx< n (bytevector-length bv))
-          (send-bytes who s bv n)))))
+    (with-unix who s
+      (check-bytevector who bv)
+      (unless (and (list? descriptors) (for-all (lambda (fd) (and (fixnum? fd) (fx>= fd 0))) descriptors))
+        (assertion-violation who "not a list of file descriptors" descriptors))
+      (unless (fx<= (length descriptors) max-descriptors)
+        (assertion-violation who "more than 253 descriptors" descriptors))
+      ;; A stream socket sends no control message with no data.
+      (when (and (eq? (socket-type s) 'stream) (fxzero? (bytevector-length bv)) (pair? descriptors))
+        (assertion-violation who "a stream socket needs at least one byte to carry descriptors" bv))
+      (let*-values ([(sa sa-length) (if address (address->sockaddr who address) (values #f 0))]
+                    [(data-length) (fx* 4 (length descriptors))]
+                    [(control-size) (if (null? descriptors) 0 (cmsg-align (fx+ cmsg-data-offset data-length)))]
+                    [(message) (message-buffer control-size)])
+        (when sa (bytevector-copy! sa 0 message (name-offset control-size) sockaddr-size))
+        (unless (null? descriptors)
+          (let ([at control-offset])
+            (bytevector-uint-set! message (fx+ at cmsg-length) (fx+ cmsg-data-offset data-length) (native-endianness)
+              cmsg-length-size)
+            (bytevector-s32-native-set! message (fx+ at cmsg-level) sol-socket)
+            (bytevector-s32-native-set! message (fx+ at cmsg-type) scm-rights)
+            (let loop ([fds descriptors] [at (fx+ at cmsg-data-offset)])
+              (unless (null? fds)
+                (bytevector-s32-native-set! message at (car fds))
+                (loop (cdr fds) (fx+ at 4))))))
+        (let-values ([(n errno) (call-retrying-interrupted
+                                  (lambda ()
+                                    (with-locked ([base message] [data-address bv])
+                                      (fill-message! base data-address (bytevector-length bv) control-size sa-length)
+                                      (c-sendmsg (socket-fd s) base msg-nosignal))))])
+          (when (fx< n 0)
+            (if address (address-error who address errno) (system-error who errno (list s))))
+          (when (fx< n (bytevector-length bv))
+            (send-bytes who s bv n #f #f))))))
 
   (define (control-messages message control-length)
     (let loop ([at control-offset] [fds '()] [credentials #f])
@@ -361,20 +363,20 @@
 
   (define (unix-socket-receive-message s size)
     (define who 'unix-socket-receive-message)
-    (check-unix who s)
-    (check-size who size)
-    (let ([bv (make-bytevector size)] [message (message-buffer receive-control-size)])
-      (let-values ([(result errno) (call-retrying-interrupted
-                                     (lambda () (receive-message-once s bv message)))])
-        (unless result (system-error who errno (list s)))
-        result)))
+    (with-unix who s
+      (check-size who size)
+      (let ([bv (make-bytevector size)] [message (message-buffer receive-control-size)])
+        (let-values ([(result errno) (call-retrying-interrupted
+                                       (lambda () (receive-message-once s bv message)))])
+          (unless result (system-error who errno (list s)))
+          result))))
 
   (define (read-name who s get-name)
-    (check-unix who s)
-    (let ([sa (make-bytevector sockaddr-size)] [sa-length (make-length-cell sockaddr-size)])
-      (let-values ([(result errno) (get-name (socket-fd s) sa sa-length)])
-        (when (fx< result 0) (system-error who errno (list s)))
-        (sockaddr->address sa (bytevector-u32-native-ref sa-length 0)))))
+    (with-unix who s
+      (let ([sa (make-bytevector sockaddr-size)] [sa-length (make-length-cell sockaddr-size)])
+        (let-values ([(result errno) (get-name (socket-fd s) sa sa-length)])
+          (when (fx< result 0) (system-error who errno (list s)))
+          (sockaddr->address sa (bytevector-u32-native-ref sa-length 0))))))
 
   (define (unix-socket-address s) (read-name 'unix-socket-address s c-getsockname))
 
@@ -393,35 +395,35 @@
   ;; socket.
   (define (unix-socket-peer-credentials s)
     (define who 'unix-socket-peer-credentials)
-    (check-unix who s)
-    (let ([fd (socket-fd s)]
-          [value (make-bytevector peer-credentials-size 0)]
-          [value-length (make-length-cell peer-credentials-size)])
-      (let-values ([(result errno)
-                    (c-getsockopt fd peer-credentials-level peer-credentials-option value value-length)])
-        (when (fx< result 0) (system-error who (if (fx= errno einval) enotconn errno) (list s))))
-      (when (or (= (bytevector-u32-native-ref value peer-credentials-uid) no-credentials) (listening? s))
-        (system-error who enotconn (list s)))
-      (make-credentials (if peer-credentials-pid
-                            (bytevector-s32-native-ref value peer-credentials-pid)
-                            (bytevector-s32-native-ref (get-option who fd peer-credentials-level peer-pid-option 4) 0))
-                        (bytevector-u32-native-ref value peer-credentials-uid)
-                        (bytevector-u32-native-ref value peer-credentials-gid))))
+    (with-unix who s
+      (let ([fd (socket-fd s)]
+            [value (make-bytevector peer-credentials-size 0)]
+            [value-length (make-length-cell peer-credentials-size)])
+        (let-values ([(result errno)
+                      (c-getsockopt fd peer-credentials-level peer-credentials-option value value-length)])
+          (when (fx< result 0) (system-error who (if (fx= errno einval) enotconn errno) (list s))))
+        (when (or (= (bytevector-u32-native-ref value peer-credentials-uid) no-credentials) (listening? s))
+          (system-error who enotconn (list s)))
+        (make-credentials (if peer-credentials-pid
+                              (bytevector-s32-native-ref value peer-credentials-pid)
+                              (bytevector-s32-native-ref (get-option who fd peer-credentials-level peer-pid-option 4) 0))
+                          (bytevector-u32-native-ref value peer-credentials-uid)
+                          (bytevector-u32-native-ref value peer-credentials-gid)))))
 
   (define (check-passing-credentials who s)
     (unless so-passcred (system-error who enoprotoopt (list s))))
 
   (define (unix-socket-pass-credentials? s)
-    (check-unix 'unix-socket-pass-credentials? s)
-    (check-passing-credentials 'unix-socket-pass-credentials? s)
-    (not (fxzero? (int-option 'unix-socket-pass-credentials? (socket-fd s) so-passcred))))
+    (with-unix 'unix-socket-pass-credentials? s
+      (check-passing-credentials 'unix-socket-pass-credentials? s)
+      (not (fxzero? (int-option 'unix-socket-pass-credentials? (socket-fd s) so-passcred)))))
 
   (define (unix-socket-pass-credentials-set! s pass?)
-    (check-unix 'unix-socket-pass-credentials-set! s)
-    (unless (boolean? pass?)
-      (assertion-violation 'unix-socket-pass-credentials-set! "not a boolean" pass?))
-    (check-passing-credentials 'unix-socket-pass-credentials-set! s)
-    (set-int-option! 'unix-socket-pass-credentials-set! s so-passcred (if pass? 1 0)))
+    (with-unix 'unix-socket-pass-credentials-set! s
+      (unless (boolean? pass?)
+        (assertion-violation 'unix-socket-pass-credentials-set! "not a boolean" pass?))
+      (check-passing-credentials 'unix-socket-pass-credentials-set! s)
+      (set-int-option! 'unix-socket-pass-credentials-set! s so-passcred (if pass? 1 0))))
 
   ;; The family is read from the socket's own address: macOS has no
   ;; SO_DOMAIN.
