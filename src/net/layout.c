@@ -481,6 +481,10 @@ static void errno_names(void)
 
 int main(void)
 {
+    _Static_assert(offsetof(struct sockaddr_un, sun_family) == offsetof(struct sockaddr_in, sin_family)
+                   && offsetof(struct sockaddr_in, sin_family) == offsetof(struct sockaddr_in6, sin6_family),
+                   "socket family offsets differ");
+    _Static_assert(sizeof(socklen_t) == 4 && sizeof(int) == 4, "expected 32-bit socklen_t and int");
     CONSTANT("af-inet", AF_INET);
     CONSTANT("af-inet6", AF_INET6);
     CONSTANT("af-unspec", AF_UNSPEC);

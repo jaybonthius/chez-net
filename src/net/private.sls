@@ -16,7 +16,7 @@
           make-deadline check-deadline wait-ready set-blocking!
           wait-lock resolver-change
           with-locked call-retrying-interrupted filled received send-bytes
-          int-option set-int-option! get-option c-getsockopt c-fcntl c-strerror
+          int-option set-int-option! get-option c-getsockopt c-strerror
           c-bind c-connect c-getsockname c-getpeername c-sendto c-recvfrom)
   (import (chezscheme))
 
@@ -118,7 +118,9 @@
   (define (cancel! token)
     (unless (socket-cancellation-canceled? token)
       (socket-cancellation-canceled?-set! token #t)
-      (for-each (lambda (fd) (c-shutdown fd shut-wr)) (socket-cancellation-waiters token))
+      (for-each
+        (lambda (fd) (call-retrying-interrupted (lambda () (c-shutdown fd shut-wr))))
+        (socket-cancellation-waiters token))
       (condition-broadcast resolver-change)))
 
   (define (socket-cancel! token)
@@ -278,7 +280,24 @@
         n))
     (let* ([old (fcntl f-getfl 0)]
            [flags (if blocking? (fxand old (fxnot o-nonblock)) (fxior old o-nonblock))])
-      (unless (fx= old flags) (fcntl f-setfl flags))))
+      (unless (fx= old flags) (fcntl f-setfl flags))
+      (not (fxlogtest old o-nonblock))))
+
+  (define (would-block? errno)
+    (or (fx= errno eagain) (fx= errno ewouldblock)))
+
+  ;; SO_ACCEPTCONN cannot identify an inherited Unix listener on macOS.
+  ;; Even the first accept must not block; restore a non-listener's flags.
+  (define (accept-once s)
+    (let* ([cell (socket-cell s)] [probe? (not (descriptor-cell-listening? cell))]
+           [restore? (and probe? (set-blocking! 'socket-accept s #f))])
+      (with-interrupts-disabled
+        (let-values ([(fd errno) (c-accept (socket-fd s))])
+          (when probe?
+            (cond
+              [(or (fx>= fd 0) (would-block? errno)) (descriptor-cell-listening?-set! cell #t)]
+              [restore? (set-blocking! 'socket-accept s #t)]))
+          (take-descriptor fd errno (socket-family s) (socket-type s))))))
 
   ;; Another acceptor may take a pending connection after poll. A blocking
   ;; accept would then ignore both cancellation and the deadline.
@@ -291,15 +310,7 @@
        (define deadline (make-deadline who seconds cancel))
        (with-socket who s
          (close-dropped-sockets!)
-         (when (and (not (descriptor-cell-listening? (socket-cell s))) (listening? s))
-           (set-blocking! who s #f)
-           (descriptor-cell-listening?-set! (socket-cell s) #t))
-         (let ([accepted
-                (transfer who s pollin deadline cancel
-                  (lambda ()
-                    (with-interrupts-disabled
-                      (let-values ([(fd errno) (c-accept (socket-fd s))])
-                        (take-descriptor fd errno (socket-family s) (socket-type s))))))])
+         (let ([accepted (transfer who s pollin deadline cancel (lambda () (accept-once s)))])
            ;; macOS inherits the listener's nonblocking flag. Chez fd ports need blocking I/O.
            (call-closing-on-failure accepted
              (lambda (client) (set-blocking! who client #t) client))))]))
@@ -474,7 +485,7 @@
         (cond
           [(and n (or (socket? n) (fx>= n 0))) n]
           [(fx= errno eintr) (retry)]
-          [(or (fx= errno eagain) (fx= errno ewouldblock))
+          [(would-block? errno)
            (unless (wait-ready who s events deadline cancel) (system-error who etimedout (list s)))
            (retry)]
           [else (system-error who errno (list s))]))))

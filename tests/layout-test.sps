@@ -1,5 +1,3 @@
-;; Every number is read at build time; these are each machine type's
-;; headers' values, and Linux's are the ones the library held by hand.
 (import (chezscheme) (test))
 
 (define-record-type system-layout
@@ -71,7 +69,7 @@
       (check-equal? (system-layout-errnos known) (system-layout-errnos generated))
       (check-equal? (system-layout-features known) (cdr (system-layout-features generated))))))
 
-(test "the errno names are the system's: Linux's as the library held them, and macOS's own numbers"
+(test "each errno maps to the name from the system headers"
   (let ([names (car (system-layout-features generated))])
     (if (memq (machine-type) '(ta6le tarm64le))
         (check-equal? linux-errno-names names)

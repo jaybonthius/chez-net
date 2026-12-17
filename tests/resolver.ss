@@ -17,6 +17,13 @@
     (lambda ()
       (check-equal? 'ecanceled (errno-raised (tcp-connect "localhost" 1 #f cancel))))))
 
+(test "lookup errors identify the endpoint"
+  (let ([c (guard (c [(socket-error? c) c]) (tcp-connect "bad name:" 1 2))])
+    (check (i/o-error? c))
+    (check-equal? 'tcp-connect (condition-who c))
+    (check-equal? '("bad name:" 1) (condition-irritants c))
+    (check-equal? 'eai-noname (socket-error-errno c))))
+
 (test "abandoned lookups keep their slots, not their callers; literals bypass the limit"
   (let* ([cancel (make-socket-cancellation)]
          [callers (map (lambda (i) (start cancel)) (iota (- lookup-limit 1)))])

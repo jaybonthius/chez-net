@@ -35,6 +35,7 @@ struct response {
 
 int getaddrinfo(const char *host, const char *service, const struct addrinfo *hints, struct addrinfo **result)
 {
+    if (strcmp(host, "bad name:") == 0) return EAI_NONAME;
     pthread_mutex_lock(&lock);
     int ticket = ++entered;
     pthread_cond_broadcast(&changed);

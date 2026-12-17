@@ -483,7 +483,6 @@
     (socket-close! a)
     (socket-close! b)))
 
-;; Copied from the README, so this file tests the example the README gives.
 (define (stale? path)
   (guard (c [(and (socket-error? c) (eq? 'econnrefused (socket-error-errno c))) #t])
     (socket-close! (unix-connect path))
@@ -500,6 +499,18 @@
       (check-equal? #f (stale? path))
       (socket-close! (socket-accept second))
       (socket-close! second))
+    (delete-file path)))
+
+(test "an inherited blocking listener accepts with a deadline and returns blocking connections"
+  (let* ([path (in-folder "adopted")] [original (unix-listen path)]
+         [fd ((foreign-procedure "dup" (int) int) (socket-descriptor original))])
+    (socket-close! original)
+    (check-equal? 0 (fcntl fd f-setfl (fxand (fcntl fd f-getfl 0) (fxnot o-nonblock))))
+    (let ([server (descriptor->unix-socket fd)])
+      (check-equal? 'etimedout (errno-raised (socket-accept server 0.01)))
+      (let* ([client (unix-connect path)] [served (socket-accept server 2)])
+        (check (not (fxlogtest o-nonblock (fcntl (socket-descriptor served) f-getfl 0))))
+        (for-each socket-close! (list server client served))))
     (delete-file path)))
 
 (delete-directory folder)
