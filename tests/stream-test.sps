@@ -487,22 +487,11 @@
     (socket-close! a)
     (socket-close! b)))
 
-(define (stale? path)
-  (guard (c [(and (socket-error? c) (eq? 'econnrefused (socket-error-errno c))) #t])
-    (socket-close! (unix-connect path))
-    #f))
-
-(test "the README's stale-file idiom: a file nobody listens on is stale and replaced; a live one is not"
-  (let* ([path (in-folder "stale-idiom")] [first (unix-listen path)])
-    (check-equal? #f (stale? path))
-    (socket-close! (socket-accept first))
-    (socket-close! first)
-    (check-equal? #t (stale? path))
-    (when (and (file-exists? path) (stale? path)) (delete-file path))
-    (let ([second (unix-listen path)])
-      (check-equal? #f (stale? path))
-      (socket-close! (socket-accept second))
-      (socket-close! second))
+(test "a second listener cannot replace a live socket"
+  (let* ([path (in-folder "taken")] [server (unix-listen path)])
+    (check-raises i/o-file-already-exists-error? (unix-listen path))
+    (let* ([client (unix-connect path)] [served (socket-accept server 1)])
+      (for-each socket-close! (list served client server)))
     (delete-file path)))
 
 (test "rejecting a nonblocking connection leaves ownership and shared file flags with its caller"

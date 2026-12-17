@@ -60,7 +60,7 @@ Each port owns a copy of the descriptor. Closing one holder leaves the others op
 
 ## Unix-domain sockets
 
-An address is a file path string or a bytevector of raw path bytes. A leading zero byte denotes a Linux abstract name, which makes no file. Reading an address gives a string for a UTF-8 path, a bytevector otherwise, or `#f` when unnamed. Closing leaves the socket file in place. Its owner removes it with `delete-file`.
+An address is a file path string or a bytevector of raw path bytes. A leading zero byte denotes a Linux abstract name, which makes no file. Reading an address gives a string for a UTF-8 path, a bytevector otherwise, or `#f` when unnamed. Closing leaves the socket file in place. Its owner removes it with `delete-file`. A refused connection does not prove the path is a stale socket: it can also name a regular file or a server between bind and listen.
 
 Bind before listening to set file permissions with `chmod` before a client can connect. A Unix connect can block on a full backlog until the listener accepts or closes. It has no timeout or cancellation argument: Linux reports `EAGAIN` rather than a pending connection that can be polled.
 
@@ -95,12 +95,6 @@ Linux has every feature. macOS has stream and datagram sockets by path, peer cre
 (define path "/run/user/1000/echo")
 (define text (make-transcoder (utf-8-codec) (eol-style lf)))
 
-;; Only one server may own this path: a second could unlink it between bind and listen.
-(define (stale? path)
-  (guard (c [(and (socket-error? c) (eq? 'econnrefused (socket-error-errno c))) #t])
-    (socket-close! (unix-connect path))
-    #f))
-
 (define (serve client)
   (let ([in (socket-input-port client (buffer-mode block) text)]
         [out (socket-output-port client (buffer-mode block) text)])
@@ -116,8 +110,6 @@ Linux has every feature. macOS has stream and datagram sockets by path, peer cre
         (close-port in)
         (socket-close! client)))))
 
-(when (and (file-exists? path) (stale? path))
-  (delete-file path))
 (define server (unix-listen path))
 (let loop ()
   (let ([client (socket-accept server)])

@@ -29,6 +29,7 @@
       ;; Linux refuses the connection; macOS says the file is no socket.
       (check (memq (socket-error-errno c) '(econnrefused enotsock))))
     (check (i/o-file-already-exists-error? (raised (unix-listen path))))
+    (check-equal? "x" (call-with-input-file path get-string-all))
     (delete-file path)))
 
 (test "binding in a folder that does not exist raises does-not-exist"

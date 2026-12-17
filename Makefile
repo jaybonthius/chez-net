@@ -27,8 +27,6 @@ $(LAYOUT): src/net/layout.c
 build: layout
 	$(CAP) $(SCHEME) -q --libdirs $(DEPENDENCIES) --script build.ss
 
-# One process per test file. A file fails when it exits non-zero or writes
-# to standard error.
 test: $(TESTS:%=run/%) interop consumer
 
 build/resolver.so: tests/resolver.c
@@ -41,7 +39,7 @@ interop: build
 	$(CAP) env SCHEME=$(SCHEME) python3 tests/peer.py
 
 # A source installation has neither the build directory nor the source
-# search path used by build.ss. Load the result without its sources too.
+# search path used by build.ss.
 consumer:
 	rm -rf build/consumer
 	mkdir -p build/consumer/build/obj/src/net
