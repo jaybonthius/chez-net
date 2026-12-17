@@ -59,3 +59,68 @@
 (test "a blocked Unix send wakes on cancellation or local close"
   (check-equal? 'ecanceled (blocked-send (lambda (a b cancel) (socket-cancel! cancel))))
   (check-equal? 'ecanceled (blocked-send (lambda (a b cancel) (socket-close! a)))))
+
+(define (packet n)
+  (let ([bytes (make-bytevector 1024 42)])
+    (bytevector-u32-native-set! bytes 0 n)
+    bytes))
+
+(define (check-packets s count)
+  (do ([i 0 (fx+ i 1)]) ((fx= i count))
+    (check-equal? (packet i) (socket-receive s 2048 1)))
+  (check (not (socket-wait-input s 0))))
+
+(define (with-full-queue type proc)
+  (let-values ([(a b) (unix-socket-pair type)])
+    (dynamic-wind
+      void
+      (lambda ()
+        (socket-send-buffer-size-set! a 8192)
+        (socket-receive-buffer-size-set! b 8192)
+        (let fill ([n 0])
+          (let ([error (errno-raised (socket-send a (packet n) 0.1))])
+            (cond
+              [error (check (positive? n)) (proc a b n error)]
+              [else (fill (fx+ n 1))]))))
+      (lambda () (socket-close! a) (socket-close! b)))))
+
+(define (blocked-packet type interrupt)
+  (with-full-queue type
+    (lambda (a b count error)
+      (check-equal? 'etimedout error)
+      (let* ([cancel (make-socket-cancellation)] [result 'pending]
+             [writer (fork-thread
+                       (lambda ()
+                         (set! result (errno-raised (socket-send a (packet count) 1 cancel)))))])
+        (check (not (socket-wait-output a 0.1)))
+        (interrupt a b cancel count)
+        (thread-join writer)
+        (when (eq? result 'ecanceled) (check-packets b count))
+        (unless result (check (not (socket-wait-input b 0))))
+        result))))
+
+(define (check-packet-backpressure type)
+  (check-equal? 'epipe (blocked-packet type (lambda (a b cancel n) (socket-shutdown-output! a))))
+  (check-equal? 'ecanceled (blocked-packet type (lambda (a b cancel n) (socket-cancel! cancel))))
+  (check-equal? #f (blocked-packet type (lambda (a b cancel n) (check-packets b (fx+ n 1))))))
+
+(when (unix-socket-supported? (unix-socket-feature seqpacket))
+  (test "a full sequenced-packet queue preserves messages across output shutdown, cancellation and resumption"
+    (check-packet-backpressure (unix-socket-type seqpacket)))
+  (test "peer input shutdown breaks a blocked sequenced-packet send"
+    (check-equal? 'epipe
+      (blocked-packet (unix-socket-type seqpacket) (lambda (a b cancel n) (socket-shutdown-input! b))))))
+
+;; macOS rejects a datagram when the receive queue fills instead of blocking the sender.
+(if (memq (machine-type) '(ta6osx tarm64osx))
+    (test "a full datagram queue rejects the excess message without losing earlier ones"
+      (with-full-queue (unix-socket-type datagram)
+        (lambda (a b count error)
+          (check-equal? 'enobufs error)
+          (check-packets b count))))
+    (begin
+      (test "a full datagram queue preserves messages across output shutdown, cancellation and resumption"
+        (check-packet-backpressure (unix-socket-type datagram)))
+      (test "peer input shutdown leaves a full datagram sender waiting for its deadline"
+        (check-equal? 'etimedout
+          (blocked-packet (unix-socket-type datagram) (lambda (a b cancel n) (socket-shutdown-input! b)))))))

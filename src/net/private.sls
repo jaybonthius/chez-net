@@ -490,10 +490,10 @@
       (with-mutex wait-lock (check-stop who s cancel))
       ready?))
 
-  ;; With a full Unix stream buffer Linux can omit POLLOUT after local
-  ;; SHUT_WR or peer SHUT_RD. Only another send will report EPIPE.
+  ;; With a full Unix socket buffer Linux can omit POLLOUT after shutdown
+  ;; even when another send would report EPIPE.
   (define (transfer-wait-deadline s events deadline)
-    (if (and (fx= events pollout) (fx= (socket-family s) af-unix) (eq? (socket-type s) 'stream))
+    (if (and (fx= events pollout) (fx= (socket-family s) af-unix))
         (let ([probe (add-duration (current-time 'time-monotonic) (make-time 'time-duration 50000000 0))])
           (if (and deadline (time<? deadline probe)) deadline probe))
         deadline))
