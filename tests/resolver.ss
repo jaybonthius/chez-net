@@ -70,8 +70,22 @@
       (for-each socket-close! (list served client server))))
   (await (+ lookup-limit 1) (+ lookup-limit 1)))
 
+(test "when both addresses listen, the first resolver result wins"
+  (allow (+ lookup-limit 2))
+  (let* ([v4 (tcp-listen "127.0.0.1" 0)]
+         [n (let-values ([(host n) (tcp-socket-address v4)]) n)]
+         [v6 (tcp-listen "::1" n)]
+         [client (tcp-connect "localhost" n 2)])
+    (let-values ([(host port) (tcp-socket-peer-address client)])
+      (check-equal? "::1" host)
+      (check-equal? n port))
+    (socket-close! (socket-accept v6 1))
+    (check (not (socket-wait-input v4 0)))
+    (for-each socket-close! (list client v6 v4)))
+  (await (+ lookup-limit 2) (+ lookup-limit 2)))
+
 (test "a stalled system lookup cannot keep the process alive"
   (let* ([cancel (make-socket-cancellation)] [caller (start cancel)])
-    (await (+ lookup-limit 2) (+ lookup-limit 1))
+    (await (+ lookup-limit 3) (+ lookup-limit 2))
     (socket-cancel! cancel)
     (thread-join caller)))
