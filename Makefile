@@ -6,7 +6,7 @@ DEPENDENCIES := $(TEST_DIR)/build/obj/src
 LIBDIRS := src::$(OBJ)/src:$(DEPENDENCIES)
 TESTS := $(sort $(wildcard tests/*-test.sps))
 
-.PHONY: deps layout build test clean $(TESTS:%=run/%)
+.PHONY: deps layout build test interop consumer clean $(TESTS:%=run/%)
 
 deps:
 	$(MAKE) -C $(TEST_DIR) SCHEME=$(SCHEME) CAP='$(CAP)' build
@@ -29,7 +29,20 @@ build: layout
 
 # One process per test file. A file fails when it exits non-zero or writes
 # to standard error.
-test: $(TESTS:%=run/%)
+test: $(TESTS:%=run/%) interop consumer
+
+interop: build
+	$(CAP) env SCHEME=$(SCHEME) python3 tests/peer.py
+
+# A source installation has neither the build directory nor the source
+# search path used by build.ss. Load the result without its sources too.
+consumer:
+	rm -rf build/consumer
+	mkdir -p build/consumer/build/obj/src/net
+	cp -R src Makefile build/consumer/
+	$(MAKE) -s -C build/consumer layout LAYOUT=src/net/build/net/layout.ss
+	cd build/consumer && $(CAP) $(SCHEME) --libdirs src::build/obj/src --script ../../tests/consumer.ss
+	cd build/consumer && $(CAP) $(SCHEME) --libdirs build/obj/src --script ../../tests/consumer.ss
 
 $(TESTS:%=run/%): run/%: build
 	@err=$$(mktemp); \

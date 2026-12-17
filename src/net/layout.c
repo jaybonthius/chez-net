@@ -540,6 +540,7 @@ int main(void)
     CONSTANT("shut-rd", SHUT_RD);
     CONSTANT("shut-wr", SHUT_WR);
     CONSTANT("shut-rdwr", SHUT_RDWR);
+    CONSTANT("f-getfd", F_GETFD);
     CONSTANT("f-setfd", F_SETFD);
     CONSTANT("f-getfl", F_GETFL);
     CONSTANT("f-setfl", F_SETFL);
