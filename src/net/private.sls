@@ -11,10 +11,10 @@
 
           socket-family socket-type socket-fd with-socket check-bytevector check-size
           make-socket-error errno-name system-error make-length-cell
-          own-descriptor prepare-descriptor! creation-flags open-socket
+          own-descriptor prepare-descriptor! mark-cloexec! new-pair open-socket c-close
           call-closing-on-failure close-dropped-sockets! listening?
-          make-deadline check-deadline check-cancellation wait-ready set-blocking!
-          wait-lock resolver-change c-socketpair
+          make-deadline check-deadline wait-ready set-blocking!
+          wait-lock resolver-change
           with-locked call-retrying-interrupted filled received send-bytes
           int-option set-int-option! get-option c-getsockopt c-fcntl c-strerror
           c-bind c-connect c-getsockname c-getpeername c-sendto c-recvfrom)
@@ -33,15 +33,16 @@
 
   (define-record-type descriptor-cell
     (sealed #t)
-    (fields descriptor stop (mutable open?) (mutable users) (mutable listening?))
-    (protocol (lambda (new) (lambda (fd) (new fd (make-socket-cancellation) #t 0 #f)))))
+    (fields descriptor stop users (mutable listening?))
+    (protocol (lambda (new) (lambda (fd) (new fd (make-socket-cancellation) (box 0) #f)))))
 
   (define-record-type socket
     (sealed #t)
     (fields cell family type))
 
   (define (socket-fd s) (descriptor-cell-descriptor (socket-cell s)))
-  (define (socket-open? s) (descriptor-cell-open? (socket-cell s)))
+  (define (cell-open? cell) (fx>= (unbox (descriptor-cell-users cell)) 0))
+  (define (socket-open? s) (cell-open? (socket-cell s)))
 
   (define c-socket
     (begin
@@ -125,23 +126,33 @@
       (assertion-violation 'socket-cancel! "not a socket cancellation" token))
     (with-mutex wait-lock (with-interrupts-disabled (cancel! token))))
 
-  ;; A waiting thread may still pass its descriptor to a system call.
-  ;; Only its last user can safely return the number for reuse.
+  ;; A message receiver may have interrupts disabled to protect incoming
+  ;; descriptors. Taking a contended mutex there can deadlock collection.
+  ;; A nonnegative count admits users; its complement withholds the number
+  ;; from reuse until the last user leaves.
+  (define (acquire-user! users)
+    (let loop ()
+      (let ([n (unbox users)])
+        (and (fx>= n 0) (or (box-cas! users n (fx+ n 1)) (loop))))))
+
+  (define (release-user! cell)
+    (let ([users (descriptor-cell-users cell)])
+      (let loop ()
+        (let* ([n (unbox users)] [next (if (fx< n 0) (fx+ n 1) (fx- n 1))])
+          (if (box-cas! users n next)
+              (when (fx= next (fxnot 0)) (c-close (descriptor-cell-descriptor cell)))
+              (loop))))))
+
   (define (call-with-open-socket who s thunk)
     (unless (socket? s) (assertion-violation who "not a socket" s))
-    (let ([cell (socket-cell s)])
-      (dynamic-wind
+    (let ([cell (socket-cell s)] [held? #f])
+      (dynamic-wind #t
+        (lambda () (set! held? (acquire-user! (descriptor-cell-users cell))))
         (lambda ()
-          (with-mutex wait-lock
-            (check-open who s)
-            (descriptor-cell-users-set! cell (fx+ (descriptor-cell-users cell) 1))))
-        thunk
+          (unless held? (assertion-violation who "the socket is closed" s))
+          (thunk))
         (lambda ()
-          (with-mutex wait-lock
-            (with-interrupts-disabled
-              (descriptor-cell-users-set! cell (fx- (descriptor-cell-users cell) 1))
-              (when (and (not (socket-open? s)) (fxzero? (descriptor-cell-users cell)))
-                (c-close (socket-fd s)))))
+          (when held? (release-user! cell))
           (keep-live s)))))
 
   (define-syntax with-socket
@@ -157,7 +168,7 @@
         (let loop ()
           (let ([cell (socket-guardian)])
             (when cell
-              (when (descriptor-cell-open? cell) (c-close (descriptor-cell-descriptor cell)))
+              (when (cell-open? cell) (c-close (descriptor-cell-descriptor cell)))
               (loop))))
         (mutex-release guardian-mutex))))
 
@@ -189,23 +200,47 @@
       (bytevector-u32-native-set! cell 0 n)
       cell))
 
-  ;; Where the call that makes a descriptor cannot make it close-on-exec,
-  ;; or a send cannot be kept from raising SIGPIPE, the descriptor is set
-  ;; so as soon as it is made. Neither call fails on a new socket.
-  (define (prepare-descriptor! fd)
-    (unless sock-cloexec (c-fcntl fd f-setfd fd-cloexec))
-    (when so-nosigpipe
-      (let ([one (make-bytevector 4)])
-        (bytevector-s32-native-set! one 0 1)
-        (c-setsockopt fd sol-socket so-nosigpipe one 4))))
-
   (define creation-flags (or sock-cloexec 0))
+
+  (define (mark-cloexec! fd)
+    (let-values ([(n errno) (call-retrying-interrupted (lambda () (c-fcntl fd f-setfd fd-cloexec)))])
+      (and (fx< n 0) errno)))
+
+  (define (prepare-descriptor! fd)
+    (and so-nosigpipe
+         (let ([one (make-bytevector 4)])
+           (bytevector-s32-native-set! one 0 1)
+           (let-values ([(n errno) (call-retrying-interrupted
+                                     (lambda () (c-setsockopt fd sol-socket so-nosigpipe one 4)))])
+             (and (fx< n 0) errno)))))
+
+  (define (new-descriptor-error fd)
+    (or (and (not sock-cloexec) (mark-cloexec! fd)) (prepare-descriptor! fd)))
+
+  (define (new-pair code)
+    (let ([fds (make-bytevector 8)])
+      (let-values ([(n errno) (call-retrying-interrupted
+                                (lambda () (c-socketpair af-unix (fxior code creation-flags) 0 fds)))])
+        (if (fx< n 0)
+            (values #f #f errno)
+            (let* ([a (bytevector-s32-native-ref fds 0)] [b (bytevector-s32-native-ref fds 4)]
+                   [error (or (new-descriptor-error a) (new-descriptor-error b))])
+              (cond
+                [error (c-close a) (c-close b) (values #f #f error)]
+                [else (values a b 0)]))))))
+
+  (define (take-descriptor fd errno family type)
+    (cond
+      [(fx< fd 0) (values #f errno)]
+      [(new-descriptor-error fd) => (lambda (error) (c-close fd) (values #f error))]
+      [else (values (own-descriptor fd family type) 0)]))
 
   (define (open-socket who family type code)
     (close-dropped-sockets!)
-    (let-values ([(s errno) (with-interrupts-disabled
-                              (let-values ([(fd errno) (c-socket family (fxior code creation-flags) 0)])
-                                (values (and (fx>= fd 0) (begin (prepare-descriptor! fd) (own-descriptor fd family type))) errno)))])
+    (let-values ([(s errno)
+                  (with-interrupts-disabled
+                    (let-values ([(fd errno) (c-socket family (fxior code creation-flags) 0)])
+                      (take-descriptor fd errno family type)))])
       (unless s (system-error who errno '()))
       s))
 
@@ -264,11 +299,7 @@
                   (lambda ()
                     (with-interrupts-disabled
                       (let-values ([(fd errno) (c-accept (socket-fd s))])
-                        (cond
-                          [(fx< fd 0) (values #f errno)]
-                          [else
-                           (prepare-descriptor! fd)
-                           (values (own-descriptor fd (socket-family s) (socket-type s)) 0)])))))])
+                        (take-descriptor fd errno (socket-family s) (socket-type s))))))])
            ;; macOS inherits the listener's nonblocking flag. Chez fd ports need blocking I/O.
            (call-closing-on-failure accepted
              (lambda (client) (set-blocking! who client #t) client))))]))
@@ -385,33 +416,33 @@
   ;; private pair wakes poll on close, listener shutdown or cancellation.
   (define (call-with-wake who s cancel proc)
     (let ([tokens (cons (descriptor-cell-stop (socket-cell s)) (if cancel (list cancel) '()))]
-          [fds (make-bytevector 8)] [reader #f] [writer #f])
+          [reader #f] [writer #f])
       (dynamic-wind
+        void
         (lambda ()
           (with-mutex wait-lock
             (check-stop who s cancel)
             (with-interrupts-disabled
-              (let-values ([(n errno) (c-socketpair af-unix (fxior sock-stream creation-flags) 0 fds)])
-                (when (fx< n 0) (system-error who errno '())))
-              (set! reader (bytevector-s32-native-ref fds 0))
-              (set! writer (bytevector-s32-native-ref fds 4))
-              (unless sock-cloexec
-                (c-fcntl reader f-setfd fd-cloexec)
-                (c-fcntl writer f-setfd fd-cloexec))
+              (let-values ([(a b errno) (new-pair sock-stream)])
+                (unless a (system-error who errno '()))
+                (set! reader a)
+                (set! writer b))
               (for-each
                 (lambda (token)
                   (socket-cancellation-waiters-set! token (cons writer (socket-cancellation-waiters token))))
-                tokens))))
-        (lambda () (proc reader))
+                tokens)))
+          (proc reader))
         (lambda ()
-          (with-mutex wait-lock
-            (with-interrupts-disabled
-              (for-each
-                (lambda (token)
-                  (socket-cancellation-waiters-set! token (remv writer (socket-cancellation-waiters token))))
-                tokens)
-              (c-close writer)
-              (c-close reader)))))))
+          (when writer
+            (with-mutex wait-lock
+              (with-interrupts-disabled
+                (for-each
+                  (lambda (token)
+                    (socket-cancellation-waiters-set! token (remv writer (socket-cancellation-waiters token))))
+                  tokens)
+                (c-close writer)
+                (c-close reader)
+                (set! writer #f))))))))
 
   (define (wait-ready who s events deadline cancel)
     (define (poll wake)
@@ -480,14 +511,17 @@
   (define (socket-close! s)
     (unless (socket? s)
       (assertion-violation 'socket-close! "not a socket" s))
-    (let ([cell (socket-cell s)])
+    (let* ([cell (socket-cell s)] [users (descriptor-cell-users cell)])
       (with-mutex wait-lock
         (with-interrupts-disabled
-          (when (socket-open? s)
-            (descriptor-cell-open?-set! cell #f)
-            (if (fxzero? (descriptor-cell-users cell))
-                (c-close (socket-fd s))
-                (cancel! (descriptor-cell-stop cell))))))))
+          (let loop ()
+            (let ([n (unbox users)])
+              (when (fx>= n 0)
+                (cond
+                  [(not (box-cas! users n (fxnot n))) (loop)]
+                  [(fxzero? n) (c-close (socket-fd s))]
+                  [else (cancel! (descriptor-cell-stop cell))]))))))
+      (keep-live s)))
 
   (define (get-option who fd level option size)
     (let ([value (make-bytevector size 0)] [value-length (make-length-cell size)])

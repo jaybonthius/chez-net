@@ -152,19 +152,10 @@
   (define (unix-socket-pair type)
     (check-type 'unix-socket-pair type)
     (close-dropped-sockets!)
-    (let ([fds (make-bytevector 8)])
-      (let-values ([(a b errno)
-                    (with-interrupts-disabled
-                      (let-values ([(result errno)
-                                    (c-socketpair af-unix (fxior (type->code type) creation-flags) 0 fds)])
-                        (if (fx< result 0)
-                            (values #f #f errno)
-                            (let ([a (bytevector-s32-native-ref fds 0)] [b (bytevector-s32-native-ref fds 4)])
-                              (prepare-descriptor! a)
-                              (prepare-descriptor! b)
-                              (values (own-descriptor a af-unix type) (own-descriptor b af-unix type) 0)))))])
+    (with-interrupts-disabled
+      (let-values ([(a b errno) (new-pair (type->code type))])
         (unless a (system-error 'unix-socket-pair errno '()))
-        (values a b))))
+        (values (own-descriptor a af-unix type) (own-descriptor b af-unix type)))))
 
   (define (unix-socket-bind! s address)
     (with-unix 'unix-socket-bind! s
@@ -349,7 +340,10 @@
             (let*-values ([(fds credentials) (control-messages message control-length)]
                           [(end?) (end-of-message-stream? s n fds credentials)])
               (when (fxzero? msg-cmsg-cloexec)
-                (for-each (lambda (fd) (c-fcntl fd f-setfd fd-cloexec)) fds))
+                (let ([error (exists mark-cloexec! fds)])
+                  (when error
+                    (for-each c-close fds)
+                    (system-error 'unix-socket-receive-message error (list s)))))
               (values
                 (make-message
                   (if end? (eof-object) (filled bv n))
@@ -435,9 +429,8 @@
     (let ([type (code->type (int-option who fd so-type))])
       (unless type
         (assertion-violation who "not a stream, datagram or seqpacket socket" fd))
-      (let-values ([(result errno) (c-fcntl fd f-setfd fd-cloexec)])
-        (when (fx< result 0) (system-error who errno (list fd))))
-      (prepare-descriptor! fd)
+      (let ([error (or (mark-cloexec! fd) (prepare-descriptor! fd))])
+        (when error (system-error who error (list fd))))
       (close-dropped-sockets!)
       (with-interrupts-disabled (own-descriptor fd af-unix type))))
 
