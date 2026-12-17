@@ -1,11 +1,16 @@
 #define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <netdb.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <signal.h>
+#include <limits.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <sys/uio.h>
 #include <sys/un.h>
@@ -477,6 +482,62 @@ static void errno_names(void)
 
 int main(void)
 {
+    _Static_assert(offsetof(struct sockaddr_un, sun_family) == offsetof(struct sockaddr_in, sin_family)
+                   && offsetof(struct sockaddr_in, sin_family) == offsetof(struct sockaddr_in6, sin6_family),
+                   "socket family offsets differ");
+    _Static_assert(sizeof(socklen_t) == 4 && sizeof(int) == 4, "expected 32-bit socklen_t and int");
+    CONSTANT("af-inet", AF_INET);
+    CONSTANT("af-inet6", AF_INET6);
+    CONSTANT("af-unspec", AF_UNSPEC);
+    CONSTANT("ipproto-tcp", IPPROTO_TCP);
+    CONSTANT("so-error", SO_ERROR);
+    CONSTANT("so-reuseaddr", SO_REUSEADDR);
+    CONSTANT("einprogress", EINPROGRESS);
+    CONSTANT("ealready", EALREADY);
+    CONSTANT("eisconn", EISCONN);
+    CONSTANT("eafnosupport", EAFNOSUPPORT);
+    CONSTANT("eai-system", EAI_SYSTEM);
+    CONSTANT("eai-noname", EAI_NONAME);
+    printf("(define eai-names '((%d . eai-again) (%d . eai-fail) (%d . eai-memory) "
+           "(%d . eai-noname) (%d . eai-family) (%d . eai-service) (%d . eai-socktype)))\n",
+           EAI_AGAIN, EAI_FAIL, EAI_MEMORY, EAI_NONAME, EAI_FAMILY, EAI_SERVICE, EAI_SOCKTYPE);
+    CONSTANT("inet6-addrstrlen", INET6_ADDRSTRLEN);
+    CONSTANT("address-size", sizeof(struct sockaddr_storage));
+    CONSTANT("inet-size", sizeof(struct sockaddr_in));
+    CONSTANT("inet6-size", sizeof(struct sockaddr_in6));
+    OFFSET("inet-addr", struct sockaddr_in, sin_addr);
+    OFFSET("inet6-addr", struct sockaddr_in6, sin6_addr);
+    OFFSET("inet6-scope", struct sockaddr_in6, sin6_scope_id);
+    OFFSET("inet-port", struct sockaddr_in, sin_port);
+    _Static_assert(offsetof(struct sockaddr_in, sin_port) == offsetof(struct sockaddr_in6, sin6_port),
+                   "IPv4 and IPv6 port offsets differ");
+    {
+        struct field fields[] = {
+            FIELD(struct addrinfo, "family", ai_family),
+            FIELD(struct addrinfo, "socktype", ai_socktype),
+            FIELD(struct addrinfo, "protocol", ai_protocol),
+            FIELD(struct addrinfo, "addrlen", ai_addrlen),
+            FIELD(struct addrinfo, "addr", ai_addr),
+            FIELD(struct addrinfo, "next", ai_next),
+        };
+        ftype("addrinfo", fields, sizeof fields / sizeof fields[0], sizeof(struct addrinfo));
+    }
+    CONSTANT("int-max", INT_MAX);
+    CONSTANT("ecanceled", ECANCELED);
+    CONSTANT("etimedout", ETIMEDOUT);
+    CONSTANT("epipe", EPIPE);
+    CONSTANT("eagain", EAGAIN);
+    CONSTANT("ewouldblock", EWOULDBLOCK);
+    CONSTANT("msg-dontwait", MSG_DONTWAIT);
+    CONSTANT("poll-size", sizeof(struct pollfd));
+    OFFSET("poll-fd", struct pollfd, fd);
+    OFFSET("poll-events", struct pollfd, events);
+    OFFSET("poll-revents", struct pollfd, revents);
+#ifdef __linux__
+    CONSTANT("pollrdhup", POLLRDHUP);
+#else
+    ABSENT("pollrdhup");
+#endif
     CONSTANT("af-unix", AF_UNIX);
     CONSTANT("sock-stream", SOCK_STREAM);
     CONSTANT("sock-dgram", SOCK_DGRAM);
@@ -485,12 +546,27 @@ int main(void)
     CONSTANT("so-type", SO_TYPE);
     CONSTANT("so-acceptconn", SO_ACCEPTCONN);
     CONSTANT("so-sndbuf", SO_SNDBUF);
+    CONSTANT("so-sndlowat", SO_SNDLOWAT);
+    CONSTANT("so-sndtimeo", SO_SNDTIMEO);
+    CONSTANT("timeval-size", sizeof(struct timeval));
+    OFFSET("timeval-usec", struct timeval, tv_usec);
+    CONSTANT("timeval-usec-size", sizeof(((struct timeval *)0)->tv_usec));
     CONSTANT("so-rcvbuf", SO_RCVBUF);
     CONSTANT("scm-rights", SCM_RIGHTS);
+#ifdef __APPLE__
+    CONSTANT("stream-control-full-errno", EMSGSIZE);
+#else
+    ABSENT("stream-control-full-errno");
+#endif
     CONSTANT("msg-trunc", MSG_TRUNC);
     CONSTANT("shut-rd", SHUT_RD);
     CONSTANT("shut-wr", SHUT_WR);
     CONSTANT("shut-rdwr", SHUT_RDWR);
+    CONSTANT("sigusr1", SIGUSR1);
+    CONSTANT("sigusr2", SIGUSR2);
+    CONSTANT("sigpipe", SIGPIPE);
+    CONSTANT("sig-default", SIG_DFL);
+    CONSTANT("f-getfd", F_GETFD);
     CONSTANT("f-setfd", F_SETFD);
     CONSTANT("f-getfl", F_GETFL);
     CONSTANT("f-setfl", F_SETFL);

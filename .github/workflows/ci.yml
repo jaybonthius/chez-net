@@ -17,14 +17,53 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          path: chez-unix-socket
+          path: chez-net
       - uses: actions/checkout@v7
         with:
           repository: jaybonthius/chez-test
           path: chez-test
       - uses: jaybonthius/setup-chez-scheme@v1
       - run: make deps build
-        working-directory: chez-unix-socket
-      - run: make -k test
-        working-directory: chez-unix-socket
+        working-directory: chez-net
+      - name: Run make -k test
+        working-directory: chez-net
         timeout-minutes: 15
+        shell: python3 {0}
+        run: |
+          import os, select, signal, subprocess, sys
+
+          command = ['make', '-k', 'test']
+          if sys.platform != 'darwin':
+              os.execvp('make', command)
+
+          stalled = False
+          with subprocess.Popen(command, stdout=subprocess.PIPE, start_new_session=True) as tests:
+              while True:
+                  if select.select([tests.stdout], [], [], 60)[0]:
+                      data = os.read(tests.stdout.fileno(), 65536)
+                      if not data:
+                          break
+                      sys.stdout.buffer.write(data)
+                      sys.stdout.flush()
+                      continue
+
+                  stalled = True
+                  print('::error::No test output for 60 seconds', flush=True)
+                  children = subprocess.run(['pgrep', '-g', str(tests.pid), '-x', 'scheme'],
+                                            stdout=subprocess.PIPE, text=True).stdout.split()
+                  if not children:
+                      os.killpg(tests.pid, signal.SIGKILL)
+                      break
+                  for pid in children:
+                      try:
+                          subprocess.run(['sample', pid, '1'], timeout=10, check=True)
+                      except (OSError, subprocess.SubprocessError) as error:
+                          print(error, file=sys.stderr)
+                  # Let make report each test's captured stderr and run the other files.
+                  for pid in map(int, children):
+                      try:
+                          if os.getpgid(pid) == tests.pid:
+                              os.kill(pid, signal.SIGKILL)
+                      except ProcessLookupError:
+                          pass
+          sys.exit(tests.returncode or int(stalled))

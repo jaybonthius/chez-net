@@ -1,6 +1,6 @@
-;; Every number is read at build time; these are each machine type's
-;; headers' values, and Linux's are the ones the library held by hand.
-(import (chezscheme) (test))
+(import (chezscheme))
+
+(include "tests/progress.ss")
 
 (define-record-type system-layout
   (fields constants sockaddr messages control peer errnos features))
@@ -41,7 +41,7 @@
 
 (define generated
   (let ()
-    (include "build/unix-socket/layout.ss")
+    (include "build/net/layout.ss")
     (let ([m (make-ftype-pointer msghdr 0)])
       (define (at p) (ftype-pointer-address p))
       (make-system-layout
@@ -71,7 +71,7 @@
       (check-equal? (system-layout-errnos known) (system-layout-errnos generated))
       (check-equal? (system-layout-features known) (cdr (system-layout-features generated))))))
 
-(test "the errno names are the system's: Linux's as the library held them, and macOS's own numbers"
+(test "each errno maps to the name from the system headers"
   (let ([names (car (system-layout-features generated))])
     (if (memq (machine-type) '(ta6le tarm64le))
         (check-equal? linux-errno-names names)
