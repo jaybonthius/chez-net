@@ -361,31 +361,61 @@
       [(s b-mode) (socket-output-port s b-mode #f)]
       [(s b-mode transcoder) (open-port 'socket-output-port open-fd-output-port s b-mode transcoder)]))
 
-  ;; Darwin's send-buffer wait ignores MSG_DONTWAIT. With one writer,
-  ;; POLLOUT guarantees room for the low-water mark, not the whole write.
-  (define (wait-to-send who s deadline cancel)
-    (unless (poll-until who s pollout -1 (current-time 'time-monotonic))
-      ;; An unconnected stream may never poll writable. Let send report
-      ;; ENOTCONN or, if the peer disconnected, EPIPE.
-      (let-values ([(n errno) (c-getpeername (socket-fd s) (make-bytevector address-size)
-                                (make-length-cell address-size))])
-        (cond
-          [(fxzero? n) (wait-ready who s pollout deadline cancel)]
-          [(not (fx= errno enotconn)) (system-error who errno (list s))])))
-    (check-stop who s cancel)
-    (check-deadline who deadline cancel))
+  ;; Darwin refuses setsockopt with EINVAL after both halves close. Only
+  ;; treat that as a broken pipe when the write filter confirms hangup.
+  (define (write-hangup? fd)
+    (let ([fds (make-bytevector poll-size 0)])
+      (bytevector-s32-native-set! fds poll-fd fd)
+      (bytevector-s16-native-set! fds poll-events pollout)
+      (let-values ([(n errno) (call-retrying-interrupted
+                                (lambda () (with-locked ([base fds]) (c-poll base 1 0))))])
+        (and (fxpositive? n) (fxlogtest (bytevector-s16-native-ref fds poll-revents) pollhup)))))
 
+  (define (set-send-timeout! who s value)
+    (let ([fd (socket-fd s)])
+      (let-values ([(n errno) (call-retrying-interrupted
+                                (lambda () (c-setsockopt fd sol-socket so-sndtimeo value timeval-size)))])
+        (cond
+          [(fxzero? n) #t]
+          [(and (fx= errno einval) (write-hangup? fd)) #f]
+          [else (system-error who errno (list s))]))))
+
+  ;; Darwin ignores MSG_DONTWAIT in the send-buffer wait. Space can shrink
+  ;; after poll, and a small peer buffer can prevent POLLOUT altogether.
+  ;; Limit the wait itself; a zero timeval would disable the timeout.
+  (define (bounded-send who s deadline previous send)
+    (let ([ms (if deadline (fxmin 10 (milliseconds-until deadline)) 10)]
+          [value (make-bytevector timeval-size 0)] [changed? #f])
+      (when (fxzero? ms) (system-error who etimedout (list s)))
+      (bytevector-uint-set! value timeval-usec (fx* ms 1000) (native-endianness) timeval-usec-size)
+      (with-interrupts-disabled
+        (dynamic-wind
+          void
+          (lambda ()
+            (set! changed? (set-send-timeout! who s value))
+            (if changed? (send) (values -1 epipe)))
+          (lambda ()
+            (when changed?
+              (set! changed? #f)
+              (set-send-timeout! who s previous)))))))
+
+  ;; SO_SNDTIMEO bounds each kernel wait, not the entire call. One
+  ;; low-water unit fits without another wait after partial progress.
   (define (send-bytes who s bv start deadline cancel)
-    (let ([count (bytevector-length bv)]
-          [limit (and stream-send-low-water (eq? (socket-type s) 'stream)
-                      (int-option who (socket-fd s) stream-send-low-water))])
+    (define (send sent size)
+      (with-locked ([base bv])
+        (c-sendto (socket-fd s) (+ base sent) size (fxior msg-nosignal msg-dontwait) 0 0)))
+    (let* ([count (bytevector-length bv)]
+           [limit (and stream-send-low-water (eq? (socket-type s) 'stream)
+                       (int-option who (socket-fd s) stream-send-low-water))]
+           [previous (and limit (get-option who (socket-fd s) sol-socket so-sndtimeo timeval-size))])
       (let loop ([sent start])
-        (let* ([left (fx- count sent)] [size (if limit (fxmin limit left) left)]
+        (let* ([left (fx- count sent)]
                [n (transfer who s pollout deadline cancel
                     (lambda ()
-                      (when (and limit (fxpositive? size)) (wait-to-send who s deadline cancel))
-                      (with-locked ([base bv])
-                        (c-sendto (socket-fd s) (+ base sent) size (fxior msg-nosignal msg-dontwait) 0 0))))])
+                      (if limit
+                          (bounded-send who s deadline previous (lambda () (send sent (fxmin limit left))))
+                          (send sent left))))])
           (when (fx< (fx+ sent n) count)
             (when (fxzero? n) (system-error who epipe (list s)))
             (loop (fx+ sent n)))))))
@@ -515,10 +545,10 @@
       (with-mutex wait-lock (check-stop who s cancel))
       ready?))
 
-  ;; With a full Unix socket buffer Linux can omit POLLOUT after shutdown
-  ;; even when another send would report EPIPE.
+  ;; Linux can omit POLLOUT after Unix shutdown, and on Darwin a short
+  ;; write can fit before the socket reaches its low-water mark.
   (define (transfer-wait-deadline s events deadline)
-    (if (and (fx= events pollout) (fx= (socket-family s) af-unix))
+    (if (and (fx= events pollout) (or stream-send-low-water (fx= (socket-family s) af-unix)))
         (let ([probe (add-duration (current-time 'time-monotonic) (make-time 'time-duration 50000000 0))])
           (if (and deadline (time<? deadline probe)) deadline probe))
         deadline))

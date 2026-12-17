@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <sys/uio.h>
 #include <sys/un.h>
@@ -531,6 +532,8 @@ int main(void)
     CONSTANT("poll-size", sizeof(struct pollfd));
     OFFSET("poll-fd", struct pollfd, fd);
     OFFSET("poll-events", struct pollfd, events);
+    OFFSET("poll-revents", struct pollfd, revents);
+    CONSTANT("pollhup", POLLHUP);
     CONSTANT("af-unix", AF_UNIX);
     CONSTANT("sock-stream", SOCK_STREAM);
     CONSTANT("sock-dgram", SOCK_DGRAM);
@@ -539,6 +542,10 @@ int main(void)
     CONSTANT("so-type", SO_TYPE);
     CONSTANT("so-acceptconn", SO_ACCEPTCONN);
     CONSTANT("so-sndbuf", SO_SNDBUF);
+    CONSTANT("so-sndtimeo", SO_SNDTIMEO);
+    CONSTANT("timeval-size", sizeof(struct timeval));
+    OFFSET("timeval-usec", struct timeval, tv_usec);
+    CONSTANT("timeval-usec-size", sizeof(((struct timeval *)0)->tv_usec));
 #ifdef __APPLE__
     CONSTANT("stream-send-low-water", SO_SNDLOWAT);
 #else

@@ -329,6 +329,13 @@
     (socket-close! a)
     (socket-close! b)))
 
+(test "a one-byte send fits even when the peer receive buffer is smaller than the write low-water mark"
+  (let-values ([(a b) (unix-socket-pair (unix-socket-type stream))])
+    (socket-receive-buffer-size-set! b 1024)
+    (socket-send a #vu8(73) 1)
+    (check-equal? #vu8(73) (socket-receive b 1 1))
+    (for-each socket-close! (list a b))))
+
 (define (fill-send-buffer s)
   (let ([chunk (make-bytevector 512 1)])
     (let loop ([sent 0])

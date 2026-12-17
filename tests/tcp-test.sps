@@ -1,6 +1,7 @@
 (import (chezscheme) (net) (net unix) (net tcp))
 
 (include "tests/progress.ss")
+(include "build/net/layout.ss")
 
 (define (local s) (call-with-values (lambda () (tcp-socket-address s)) list))
 (define (peer s) (call-with-values (lambda () (tcp-socket-peer-address s)) list))
@@ -71,7 +72,6 @@
   (let* ([server (tcp-listen "127.0.0.1" 0)] [client (tcp-connect "127.0.0.1" (port server))]
          [served (socket-accept server)] [in (socket-input-port served)] [out (socket-output-port client)])
     (let ()
-      (include "build/net/layout.ss")
       (define fcntl (foreign-procedure (__varargs_after 2) "fcntl" (int int int) int))
       (for-each
         (lambda (fd)
@@ -106,6 +106,61 @@
       (check-equal? #vu8(4) (socket-receive client 1 1))
       (for-each socket-close! (list client served server)))))
 
+(define port-timeout-usec 500000)
+
+(define (send-timeout fd)
+  (import (only (net private) get-option))
+  (get-option 'send-timeout fd sol-socket so-sndtimeo timeval-size))
+
+(define (use-port-timeout! fd)
+  (let ([value (make-bytevector timeval-size 0)]
+        [set (foreign-procedure "setsockopt" (int int int u8* unsigned-32) int)])
+    (bytevector-uint-set! value timeval-usec port-timeout-usec (native-endianness) timeval-usec-size)
+    (assert (zero? (set fd sol-socket so-sndtimeo value timeval-size)))
+    (send-timeout fd)))
+
+(define (check-before-port-timeout start)
+  (check (time<? (time-difference (current-time 'time-monotonic) start)
+                 (make-time 'time-duration (fx* port-timeout-usec 1000) 0))))
+
+(test "a writable observation that goes stale cannot pin a send or leave its port timed out"
+  (let* ([server (tcp-listen "127.0.0.1" 0)] [client (tcp-connect "127.0.0.1" (port server))]
+         [served (socket-accept server)] [out (socket-output-port client)] [fd (port-file-descriptor out)]
+         [original (use-port-timeout! fd)] [cancel (make-socket-cancellation)]
+         [data (make-bytevector (* 8 1024 1024) 55)])
+    (socket-send-buffer-size-set! client 8192)
+    (socket-receive-buffer-size-set! served 8192)
+    (socket-send client #vu8(7) 1)
+    (check-equal? original (send-timeout fd))
+    (check (socket-wait-output client 0))
+    (let ([start (current-time 'time-monotonic)])
+      (check-equal? 'etimedout (errno-raised (socket-send client data 0.05)))
+      (check-before-port-timeout start))
+    (check-equal? original (send-timeout fd))
+    (let* ([result 'pending] [start (current-time 'time-monotonic)]
+           [writer (fork-thread
+                     (lambda () (set! result (errno-raised (socket-send client data #f cancel)))))])
+      (check (not (socket-wait-output client 0.02)))
+      (socket-cancel! cancel)
+      (thread-join writer)
+      (check-before-port-timeout start)
+      (check-equal? 'ecanceled result))
+    (check-equal? original (send-timeout fd))
+    ;; The writer must have returned before the peer makes any room.
+    (let ([reader (fork-thread
+                    (lambda ()
+                      (let* ([in (socket-input-port served)] [received (get-bytevector-all in)])
+                        (check-equal? 7 (bytevector-u8-ref received 0))
+                        (check-equal? 3 (bytevector-u8-ref received (fx- (bytevector-length received) 1)))
+                        (close-port in))))])
+      (check (socket-wait-output client 1))
+      (put-u8 out 3)
+      (flush-output-port out)
+      (socket-shutdown-output! client)
+      (thread-join reader))
+    (close-port out)
+    (for-each socket-close! (list client served server))))
+
 (test "a timed-out TCP send leaves its port blocking and the transferred prefix intact"
   (let* ([server (tcp-listen "127.0.0.1" 0)] [client (tcp-connect "127.0.0.1" (port server))]
          [served (socket-accept server)] [out (socket-output-port client)]
@@ -114,7 +169,6 @@
     (socket-receive-buffer-size-set! served 8192)
     (check-equal? 'etimedout (errno-raised (socket-send client data 0.1)))
     (let ()
-      (include "build/net/layout.ss")
       (define fcntl (foreign-procedure (__varargs_after 2) "fcntl" (int int int) int))
       (check (not (fxlogtest (fcntl (port-file-descriptor out) f-getfl 0) o-nonblock))))
     (socket-shutdown-output! client)
