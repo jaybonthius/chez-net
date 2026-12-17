@@ -189,7 +189,7 @@
 
   (define unix-listen
     (case-lambda
-      [(address) (unix-listen address largest-backlog)]
+      [(address) (unix-listen address int-max)]
       [(address backlog)
        (call-closing-on-failure (make-unix-socket 'stream)
          (lambda (s)

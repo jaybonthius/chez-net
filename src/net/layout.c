@@ -1,4 +1,6 @@
 #define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <netdb.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -478,7 +480,43 @@ static void errno_names(void)
 
 int main(void)
 {
-    CONSTANT("largest-backlog", INT_MAX);
+    CONSTANT("af-inet", AF_INET);
+    CONSTANT("af-inet6", AF_INET6);
+    CONSTANT("af-unspec", AF_UNSPEC);
+    CONSTANT("ipproto-tcp", IPPROTO_TCP);
+    CONSTANT("so-error", SO_ERROR);
+    CONSTANT("so-reuseaddr", SO_REUSEADDR);
+    CONSTANT("einprogress", EINPROGRESS);
+    CONSTANT("ealready", EALREADY);
+    CONSTANT("eisconn", EISCONN);
+    CONSTANT("eafnosupport", EAFNOSUPPORT);
+    CONSTANT("eai-system", EAI_SYSTEM);
+    CONSTANT("eai-noname", EAI_NONAME);
+    printf("(define eai-names '((%d . eai-again) (%d . eai-fail) (%d . eai-memory) "
+           "(%d . eai-noname) (%d . eai-family) (%d . eai-service) (%d . eai-socktype)))\n",
+           EAI_AGAIN, EAI_FAIL, EAI_MEMORY, EAI_NONAME, EAI_FAMILY, EAI_SERVICE, EAI_SOCKTYPE);
+    CONSTANT("inet6-addrstrlen", INET6_ADDRSTRLEN);
+    CONSTANT("address-size", sizeof(struct sockaddr_storage));
+    CONSTANT("inet-size", sizeof(struct sockaddr_in));
+    CONSTANT("inet6-size", sizeof(struct sockaddr_in6));
+    OFFSET("inet-addr", struct sockaddr_in, sin_addr);
+    OFFSET("inet6-addr", struct sockaddr_in6, sin6_addr);
+    OFFSET("inet6-scope", struct sockaddr_in6, sin6_scope_id);
+    OFFSET("inet-port", struct sockaddr_in, sin_port);
+    _Static_assert(offsetof(struct sockaddr_in, sin_port) == offsetof(struct sockaddr_in6, sin6_port),
+                   "IPv4 and IPv6 port offsets differ");
+    {
+        struct field fields[] = {
+            FIELD(struct addrinfo, "family", ai_family),
+            FIELD(struct addrinfo, "socktype", ai_socktype),
+            FIELD(struct addrinfo, "protocol", ai_protocol),
+            FIELD(struct addrinfo, "addrlen", ai_addrlen),
+            FIELD(struct addrinfo, "addr", ai_addr),
+            FIELD(struct addrinfo, "next", ai_next),
+        };
+        ftype("addrinfo", fields, sizeof fields / sizeof fields[0], sizeof(struct addrinfo));
+    }
+    CONSTANT("int-max", INT_MAX);
     CONSTANT("ecanceled", ECANCELED);
     CONSTANT("etimedout", ETIMEDOUT);
     CONSTANT("epipe", EPIPE);
@@ -488,7 +526,6 @@ int main(void)
     CONSTANT("poll-size", sizeof(struct pollfd));
     OFFSET("poll-fd", struct pollfd, fd);
     OFFSET("poll-events", struct pollfd, events);
-    OFFSET("poll-revents", struct pollfd, revents);
     CONSTANT("af-unix", AF_UNIX);
     CONSTANT("sock-stream", SOCK_STREAM);
     CONSTANT("sock-dgram", SOCK_DGRAM);

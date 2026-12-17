@@ -218,10 +218,10 @@
 
   (define socket-listen!
     (case-lambda
-      [(s) (socket-listen! s largest-backlog)]
+      [(s) (socket-listen! s int-max)]
       [(s backlog)
        (with-socket 'socket-listen! s
-         (unless (and (fixnum? backlog) (fx<= 0 backlog largest-backlog))
+         (unless (and (fixnum? backlog) (fx<= 0 backlog int-max))
            (assertion-violation 'socket-listen! "not a backlog" backlog))
          (let-values ([(result errno) (c-listen (socket-fd s) backlog)])
            (when (fx< result 0) (system-error 'socket-listen! errno (list s))))
@@ -373,7 +373,7 @@
 
   (define (milliseconds-until deadline)
     (let ([left (time-difference deadline (current-time 'time-monotonic))])
-      (max 0 (min largest-backlog (+ (* (time-second left) 1000) (ceiling (/ (time-nanosecond left) 1000000)))))))
+      (max 0 (min int-max (+ (* (time-second left) 1000) (ceiling (/ (time-nanosecond left) 1000000)))))))
 
   (define (check-stop who s cancel)
     (check-cancellation who cancel)
