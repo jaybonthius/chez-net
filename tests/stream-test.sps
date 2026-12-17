@@ -106,6 +106,44 @@
     (socket-close! a)
     (socket-close! b)))
 
+(define fcntl (foreign-procedure (__varargs_after 2) "fcntl" (int int int) int))
+(define (close-on-exec? fd) (fxlogtest fd-cloexec (fcntl fd f-getfd 0)))
+
+(define (check-broken-pipe s)
+  (import (only (net private) int-option))
+  ;; MSG_NOSIGNAL on send can hide a missing socket option on port writes.
+  (when so-nosigpipe
+    (check (not (zero? (int-option 'getsockopt (socket-descriptor s) so-nosigpipe)))))
+  (let ([signal (foreign-procedure "signal" (int iptr) iptr)] [previous #f])
+    (dynamic-wind
+      (lambda ()
+        (set! previous (signal sigpipe sig-default))
+        (assert (not (= previous -1))))
+      (lambda () (check-equal? 'epipe (errno-raised (socket-send s #vu8(1) 1))))
+      (lambda () (check-equal? sig-default (signal sigpipe previous))))))
+
+(test "a Unix client closes before accept"
+  (let* ([path (in-folder "probe")] [server (unix-listen path)])
+    (socket-close! (unix-connect path))
+    (test "accept returns a close-on-exec socket with EOF and EPIPE without SIGPIPE"
+      (let ([served (socket-accept server 1)])
+        (dynamic-wind
+          void
+          (lambda ()
+            (check (close-on-exec? (socket-descriptor served)))
+            (check (eof-object? (socket-receive served 1 1)))
+            (check-broken-pipe served))
+          (lambda () (socket-close! served)))))
+    (test "the same listener serves the next client"
+      (let* ([client (unix-connect path)] [served (socket-accept server 1)])
+        (socket-send client #vu8(2) 1)
+        (check-equal? #vu8(2) (socket-receive served 1 1))
+        (socket-send served #vu8(3) 1)
+        (check-equal? #vu8(3) (socket-receive client 1 1))
+        (for-each socket-close! (list served client))))
+    (socket-close! server)
+    (delete-file path)))
+
 (test "a server thread accepts clients from eight threads and answers each on a thread of its own"
   (let* ([path (in-folder "many")] [server (unix-listen path)] [clients 8])
     (define (serve s)
@@ -383,10 +421,6 @@
         (let ([client (guard (c [#t c]) (unix-connect raw-path))])
           (check-equal? 'econnrefused (errno-of client)))
         (check-equal? 0 (unlink (bytevector-append raw-path (bytevector 0)))))))
-
-(load-shared-object #f)
-(define fcntl (foreign-procedure (__varargs_after 2) "fcntl" (int int int) int))
-(define (close-on-exec? fd) (fxlogtest fd-cloexec (fcntl fd f-getfd 0)))
 
 (test "every descriptor the library makes is close-on-exec: sockets, accepted sockets, pairs and port copies"
   (let* ([path (in-folder "cloexec")] [server (unix-listen path)] [client (unix-connect path)]
