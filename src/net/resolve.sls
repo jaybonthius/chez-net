@@ -86,8 +86,10 @@
   ;; the worker owns the result and the slot until libc returns.
   (define lookup-limit 8)
   (define active 0)
+  (define slot-available (make-socket-cancellation))
 
   (define (run-lookup who deadline cancel thunk)
+    (define done (make-socket-cancellation))
     (define answer #f)
     (define (worker)
       (let ([result (guard (c [#t (lambda () (raise c))])
@@ -95,24 +97,24 @@
         (with-mutex wait-lock
           (set! active (fx- active 1))
           (set! answer result)
-          (condition-broadcast resolver-change))))
-    (define (await ready?)
-      (let wait ()
-        (check-deadline who deadline cancel)
-        (unless (ready?)
-          (let ([now (current-time 'time-monotonic)])
-            (when (or (not deadline) (time<? now deadline))
-              (condition-wait resolver-change wait-lock (and deadline (time-difference deadline now)))))
-          (wait))))
-    (let ([result
-           (with-mutex wait-lock
-             (await (lambda () (fx< active lookup-limit)))
-             (with-interrupts-disabled
-               (fork-thread worker)
-               (set! active (fx+ active 1)))
-             (await (lambda () answer))
-             answer)])
-      (result)))
+          (socket-cancel! done)
+          (socket-cancel! slot-available)
+          (set! slot-available (make-socket-cancellation)))))
+    (let acquire ()
+      (let ([busy (with-mutex wait-lock
+                    (check-deadline who deadline cancel)
+                    (cond
+                      [(fx= active lookup-limit) slot-available]
+                      [else
+                       (with-interrupts-disabled
+                         (fork-thread worker)
+                         (set! active (fx+ active 1)))
+                       #f]))])
+        (when busy
+          (wait-for-signal who busy deadline cancel)
+          (acquire))))
+    (wait-for-signal who done deadline cancel)
+    (answer))
 
   (define (resolve who host port deadline cancel)
     (check-deadline who deadline cancel)

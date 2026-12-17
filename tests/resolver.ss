@@ -24,16 +24,22 @@
     (check-equal? '("bad name:" 1) (condition-irritants c))
     (check-equal? 'eai-noname (socket-error-errno c))))
 
+(define (check-timeout seconds operation)
+  (let ([start (current-time 'time-monotonic)])
+    (check-equal? 'etimedout (errno-raised (operation seconds)))
+    (let ([elapsed (time-difference (current-time 'time-monotonic) start)])
+      (check (>= (+ (time-second elapsed) (/ (time-nanosecond elapsed) 1000000000)) seconds)))))
+
 (test "abandoned lookups keep their slots, not their callers; literals bypass the limit"
-  (let* ([cancel (make-socket-cancellation)]
+  (let* ([before (length (directory-list "/dev/fd"))] [cancel (make-socket-cancellation)]
          [callers (map (lambda (i) (start cancel)) (iota (- lookup-limit 1)))])
     (await (- lookup-limit 1) 0)
-    (check-equal? 'etimedout (errno-raised (tcp-listen "localhost" 0 0.1)))
+    (check-timeout 1/10 (lambda (seconds) (tcp-listen "localhost" 0 seconds)))
     (await lookup-limit 0)
     (socket-cancel! cancel)
     (for-each thread-join callers)
     (collect-rendezvous)
-    (check-equal? 'etimedout (errno-raised (tcp-connect "localhost" 1 0.05)))
+    (check-timeout 1/20 (lambda (seconds) (tcp-connect "localhost" 1 seconds)))
     (let* ([cancel (make-socket-cancellation)] [caller (start cancel)])
       (socket-cancel! cancel)
       (thread-join caller))
@@ -45,6 +51,7 @@
           (for-each socket-close! (list served client server))))
       '("127.0.0.1" "::1"))
     (await lookup-limit 0)
+    (check-equal? before (length (directory-list "/dev/fd")))
     (allow lookup-limit)
     (await lookup-limit lookup-limit)))
 

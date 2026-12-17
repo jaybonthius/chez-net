@@ -14,7 +14,7 @@
           own-descriptor prepare-descriptor! mark-cloexec! new-pair open-socket c-close
           call-closing-on-failure close-dropped-sockets! listening?
           make-deadline check-deadline wait-ready set-blocking!
-          wait-lock resolver-change
+          wait-lock wait-for-signal
           with-locked call-retrying-interrupted filled received send-bytes
           int-option set-int-option! get-option c-getsockopt c-strerror
           c-bind c-connect c-getsockname c-getpeername c-sendto c-recvfrom)
@@ -113,15 +113,13 @@
       s))
 
   (define wait-lock (make-mutex))
-  (define resolver-change (make-condition))
 
   (define (cancel! token)
     (unless (socket-cancellation-canceled? token)
       (socket-cancellation-canceled?-set! token #t)
       (for-each
         (lambda (fd) (call-retrying-interrupted (lambda () (c-shutdown fd shut-wr))))
-        (socket-cancellation-waiters token))
-      (condition-broadcast resolver-change)))
+        (socket-cancellation-waiters token))))
 
   (define (socket-cancel! token)
     (unless (socket-cancellation? token)
@@ -423,26 +421,28 @@
     (when (socket-cancellation-canceled? (descriptor-cell-stop (socket-cell s)))
       (system-error who einval (list s))))
 
-  ;; Closing a listener does not interrupt accept on every system. A
-  ;; private pair wakes poll on close, listener shutdown or cancellation.
-  (define (call-with-wake who s cancel proc)
-    (let ([tokens (cons (descriptor-cell-stop (socket-cell s)) (if cancel (list cancel) '()))]
+  ;; A private pair lets the same poll wait for I/O and for a signal
+  ;; from another thread. Registration and signaling share the lock so a
+  ;; signal arriving before the poll cannot be lost.
+  (define (call-with-wake who signal cancel proc)
+    (let ([tokens (if cancel (list signal cancel) (list signal))]
           [reader #f] [writer #f])
       (dynamic-wind
         void
         (lambda ()
           (with-mutex wait-lock
-            (check-stop who s cancel)
-            (with-interrupts-disabled
-              (let-values ([(a b errno) (new-pair sock-stream)])
-                (unless a (system-error who errno '()))
-                (set! reader a)
-                (set! writer b))
-              (for-each
-                (lambda (token)
-                  (socket-cancellation-waiters-set! token (cons writer (socket-cancellation-waiters token))))
-                tokens)))
-          (proc reader))
+            (check-cancellation who cancel)
+            (unless (socket-cancellation-canceled? signal)
+              (with-interrupts-disabled
+                (let-values ([(a b errno) (new-pair sock-stream)])
+                  (unless a (system-error who errno '()))
+                  (set! reader a)
+                  (set! writer b))
+                (for-each
+                  (lambda (token)
+                    (socket-cancellation-waiters-set! token (cons writer (socket-cancellation-waiters token))))
+                  tokens))))
+          (if reader (proc reader) #t))
         (lambda ()
           (when writer
             (with-mutex wait-lock
@@ -455,25 +455,34 @@
                 (c-close reader)
                 (set! writer #f))))))))
 
+  (define (poll-until who s events wake deadline)
+    (let ([fds (make-bytevector (fx* 2 poll-size) 0)])
+      (bytevector-s32-native-set! fds poll-fd (if s (socket-fd s) -1))
+      (bytevector-s16-native-set! fds poll-events events)
+      (bytevector-s32-native-set! fds (fx+ poll-size poll-fd) wake)
+      (bytevector-s16-native-set! fds (fx+ poll-size poll-events) pollin)
+      (let retry ()
+        (let-values ([(n errno) (with-locked ([base fds])
+                                  (c-poll base 2 (if deadline (milliseconds-until deadline) -1)))])
+          (cond
+            [(fx> n 0) #t]
+            [(fxzero? n) (if (and deadline (time<? (current-time 'time-monotonic) deadline)) (retry) #f)]
+            [(fx= errno eintr) (retry)]
+            [else (system-error who errno (if s (list s) '()))])))))
+
+  ;; Chez converts a timed condition wait to an absolute wall-clock time.
+  ;; A clock adjustment must not extend a resolver deadline.
+  (define (wait-for-signal who signal deadline cancel)
+    (call-with-wake who signal cancel (lambda (wake) (poll-until who #f 0 wake deadline)))
+    (check-deadline who deadline cancel))
+
   (define (wait-ready who s events deadline cancel)
-    (define (poll wake)
-      (let ([fds (make-bytevector (fx* 2 poll-size) 0)])
-        (bytevector-s32-native-set! fds poll-fd (socket-fd s))
-        (bytevector-s16-native-set! fds poll-events events)
-        (bytevector-s32-native-set! fds (fx+ poll-size poll-fd) wake)
-        (bytevector-s16-native-set! fds (fx+ poll-size poll-events) pollin)
-        (let retry ()
-          (let-values ([(n errno) (with-locked ([base fds])
-                                    (c-poll base 2 (if deadline (milliseconds-until deadline) -1)))])
-            (with-mutex wait-lock (check-stop who s cancel))
-            (cond
-              [(fx> n 0) #t]
-              [(fxzero? n) (if (and deadline (time<? (current-time 'time-monotonic) deadline)) (retry) #f)]
-              [(fx= errno eintr) (retry)]
-              [else (system-error who errno (list s))])))))
-    (if (and deadline (time>=? (current-time 'time-monotonic) deadline))
-        (poll -1)
-        (call-with-wake who s cancel poll)))
+    (define (poll wake) (poll-until who s events wake deadline))
+    (let ([ready? (if (and deadline (time>=? (current-time 'time-monotonic) deadline))
+                      (poll -1)
+                      (call-with-wake who (descriptor-cell-stop (socket-cell s)) cancel poll))])
+      (with-mutex wait-lock (check-stop who s cancel))
+      ready?))
 
   ;; With a full Unix stream buffer Linux can omit POLLOUT after local
   ;; SHUT_WR or peer SHUT_RD. Only another send will report EPIPE.
