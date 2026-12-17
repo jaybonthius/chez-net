@@ -1,6 +1,6 @@
 (library (net resolve)
   (export resolve address-family address-host address-port
-          run-lookup lookup-limit)
+          lookup-limit)
   (import (chezscheme) (net private))
 
   (include "build/net/layout.ss")
