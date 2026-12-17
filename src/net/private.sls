@@ -11,11 +11,11 @@
 
           socket-family socket-type socket-fd with-socket check-bytevector check-size
           make-socket-error errno-name system-error make-length-cell
-          own-descriptor prepare-descriptor! mark-cloexec! new-pair open-socket c-close
+          own-descriptor adopt-descriptor prepare-descriptor! mark-cloexec! new-pair open-socket c-close
           call-closing-on-failure close-dropped-sockets! listening?
-          make-deadline check-deadline wait-ready set-blocking! descriptor-blocking?
+          make-deadline check-deadline wait-ready set-nonblocking! descriptor-blocking?
           wait-lock wait-for-signal
-          with-locked call-retrying-interrupted filled received send-bytes
+          with-locked call-retrying-interrupted transfer transfer-result filled received send-bytes
           int-option set-int-option! get-option c-getsockopt c-strerror
           c-bind c-connect c-getsockname c-getpeername c-sendto c-recvfrom)
   (import (chezscheme))
@@ -38,7 +38,7 @@
 
   (define-record-type socket
     (sealed #t)
-    (fields cell family type))
+    (fields cell family type adopted?))
 
   (define (socket-fd s) (descriptor-cell-descriptor (socket-cell s)))
   (define (cell-open? cell) (fx>= (unbox (descriptor-cell-users cell)) 0))
@@ -107,10 +107,13 @@
 
   ;; Callers run this with interrupts disabled, from the call that made the
   ;; descriptor, so no escaping handler can come between and leak it.
-  (define (own-descriptor fd family type)
-    (let* ([cell (make-descriptor-cell fd)] [s (make-socket cell family type)])
+  (define (register-descriptor fd family type adopted?)
+    (let* ([cell (make-descriptor-cell fd)] [s (make-socket cell family type adopted?)])
       (socket-guardian s cell)
       s))
+
+  (define (own-descriptor fd family type) (register-descriptor fd family type #f))
+  (define (adopt-descriptor fd type) (register-descriptor fd af-unix type #t))
 
   (define wait-lock (make-mutex))
 
@@ -186,12 +189,15 @@
                (lambda () (let ([address (object->reference-address bv)] ...) body1 body2 ...))
                (lambda () (unlock-object bv) ...)))])))
 
+  (define (failed? result)
+    (or (not result) (and (fixnum? result) (fxnegative? result))))
+
   ;; Each attempt is its own section, so between attempts interrupts are on
   ;; and a handler due, such as a keyboard interrupt, runs before the retry.
   (define (call-retrying-interrupted attempt)
     (let retry ()
       (let-values ([(result errno) (attempt)])
-        (if (and (or (not result) (and (fixnum? result) (fx< result 0))) (fx= errno eintr))
+        (if (and (failed? result) (fx= errno eintr))
             (retry)
             (values result errno)))))
 
@@ -232,7 +238,8 @@
         (if (fx< n 0)
             (values #f #f errno)
             (let* ([a (bytevector-s32-native-ref fds 0)] [b (bytevector-s32-native-ref fds 4)]
-                   [error (or (new-descriptor-error a) (new-descriptor-error b))])
+                   [error (or (new-descriptor-error a) (new-descriptor-error b)
+                              (and (fx= code sock-stream) (or (nonblocking-error a) (nonblocking-error b))))])
               (cond
                 [error (c-close a) (c-close b) (values #f #f error)]
                 [else (values a b 0)]))))))
@@ -266,9 +273,14 @@
        (with-socket 'socket-listen! s
          (unless (and (fixnum? backlog) (fx<= 0 backlog int-max))
            (assertion-violation 'socket-listen! "not a backlog" backlog))
+         ;; An adopted packet socket may still share its blocking mode with
+         ;; another holder. Refuse before listen changes the endpoint.
+         (when (and (socket-adopted? s) (not (eq? (socket-type s) 'datagram))
+                    (descriptor-blocking? 'socket-listen! (socket-fd s)))
+           (assertion-violation 'socket-listen! "an adopted listener must be nonblocking" s))
          (let-values ([(result errno) (c-listen (socket-fd s) backlog)])
            (when (fx< result 0) (system-error 'socket-listen! errno (list s))))
-         (set-blocking! 'socket-listen! s #f)
+         (unless (socket-adopted? s) (set-nonblocking! 'socket-listen! s))
          (descriptor-cell-listening?-set! (socket-cell s) #t))]))
 
   ;; macOS answers SO_ACCEPTCONN for no Unix socket, so a socket this
@@ -279,37 +291,37 @@
           (let-values ([(result errno) (c-getsockopt (socket-fd s) sol-socket so-acceptconn value value-length)])
             (and (fx= result 0) (fx= 1 (bytevector-s32-native-ref value 0)))))))
 
-  (define (descriptor-flags who fd)
-    (let-values ([(flags errno) (call-retrying-interrupted (lambda () (c-fcntl fd f-getfl 0)))])
-      (when (fx< flags 0) (system-error who errno (list fd)))
-      flags))
+  (define (descriptor-flags fd)
+    (call-retrying-interrupted (lambda () (c-fcntl fd f-getfl 0))))
 
   (define (descriptor-blocking? who fd)
-    (not (fxlogtest (descriptor-flags who fd) o-nonblock)))
+    (let-values ([(flags errno) (descriptor-flags fd)])
+      (when (fx< flags 0) (system-error who errno (list fd)))
+      (not (fxlogtest flags o-nonblock))))
 
-  (define (set-blocking! who s blocking?)
-    (let* ([fd (socket-fd s)] [old (descriptor-flags who fd)]
-           [flags (if blocking? (fxand old (fxnot o-nonblock)) (fxior old o-nonblock))])
-      (unless (fx= old flags)
-        (let-values ([(n errno) (call-retrying-interrupted (lambda () (c-fcntl fd f-setfl flags)))])
-          (when (fx< n 0) (system-error who errno (list s)))))
-      (not (fxlogtest old o-nonblock))))
+  (define (nonblocking-error fd)
+    (let-values ([(flags errno) (descriptor-flags fd)])
+      (cond
+        [(fx< flags 0) errno]
+        [(fxlogtest flags o-nonblock) #f]
+        [else
+         (let-values ([(n errno) (call-retrying-interrupted
+                                   (lambda () (c-fcntl fd f-setfl (fxior flags o-nonblock))))])
+           (and (fx< n 0) errno))])))
+
+  (define (set-nonblocking! who s)
+    (let ([errno (nonblocking-error (socket-fd s))])
+      (when errno (system-error who errno (list s)))))
 
   (define (would-block? errno)
     (or (fx= errno eagain) (fx= errno ewouldblock)))
 
-  ;; SO_ACCEPTCONN cannot identify an inherited Unix listener on macOS.
-  ;; Even the first accept must not block; restore a non-listener's flags.
   (define (accept-once s)
-    (let* ([cell (socket-cell s)] [probe? (not (descriptor-cell-listening? cell))]
-           [restore? (and probe? (set-blocking! 'socket-accept s #f))])
-      (with-interrupts-disabled
-        (let-values ([(fd errno) (c-accept (socket-fd s))])
-          (when probe?
-            (cond
-              [(or (fx>= fd 0) (would-block? errno)) (descriptor-cell-listening?-set! cell #t)]
-              [restore? (set-blocking! 'socket-accept s #t)]))
-          (take-descriptor fd errno (socket-family s) (socket-type s))))))
+    (with-interrupts-disabled
+      (let-values ([(fd errno) (c-accept (socket-fd s))])
+        (when (or (fx>= fd 0) (would-block? errno))
+          (descriptor-cell-listening?-set! (socket-cell s) #t))
+        (take-descriptor fd errno (socket-family s) (socket-type s)))))
 
   ;; Another acceptor may take a pending connection after poll. A blocking
   ;; accept would then ignore both cancellation and the deadline.
@@ -323,102 +335,94 @@
        (with-socket who s
          (close-dropped-sockets!)
          (let ([accepted (transfer who s pollin deadline cancel (lambda () (accept-once s)))])
-           ;; macOS inherits the listener's nonblocking flag. Chez fd ports need blocking I/O.
            (call-closing-on-failure accepted
-             (lambda (client) (set-blocking! who client #t) client))))]))
+             (lambda (client)
+               (when (eq? (socket-type client) 'stream) (set-nonblocking! who client))
+               client))))]))
 
-  ;; The copy is made and handed to its port in one section with interrupts
-  ;; off, so the port, which Chez closes when it is closed or collected, is
-  ;; its only holder.
+  ;; A port may outlive the original socket. Its private copy shares the
+  ;; connection but has its own close, waiters and guardian registration.
   (define (open-port who open s b-mode transcoder)
     (with-socket who s
       (unless (buffer-mode? b-mode)
         (assertion-violation who "not a buffer mode" b-mode))
       (unless (or (not transcoder) (transcoder? transcoder))
         (assertion-violation who "not a transcoder" transcoder))
-      (let-values ([(port errno)
-                    (with-interrupts-disabled
-                      (let-values ([(copy errno) (c-fcntl (socket-fd s) f-dupfd-cloexec 0)])
-                        (if (fx< copy 0)
-                            (values #f errno)
-                            (let ([done? #f])
-                              (dynamic-wind
-                                void
-                                (lambda () (let ([p (open copy b-mode transcoder)]) (set! done? #t) (values p 0)))
-                                (lambda () (unless done? (c-close copy))))))))])
-        (unless port (system-error who errno (list s)))
-        port)))
+      (close-dropped-sockets!)
+      (let ([copy (with-interrupts-disabled
+                    (let-values ([(fd errno) (call-retrying-interrupted
+                                               (lambda () (c-fcntl (socket-fd s) f-dupfd-cloexec 0)))])
+                      (when (fx< fd 0) (system-error who errno (list s)))
+                      (own-descriptor fd (socket-family s) (socket-type s))))])
+        (call-closing-on-failure copy
+          (lambda (copy)
+            (parameterize ([custom-port-buffer-size (if (eq? b-mode (buffer-mode none)) 1 (file-buffer-size))])
+              (open copy b-mode transcoder)))))))
+
+  (define (open-input s b-mode transcoder)
+    (define single? (and transcoder (eq? b-mode (buffer-mode none))))
+    (define (read! bv start count)
+      (with-socket 'socket-input-port s
+        (receive-bytes 'socket-input-port s bv start (if single? (fxmin 1 count) count) #f #f)))
+    (let ([p (make-custom-binary-input-port "socket" read! #f #f (lambda () (socket-close! s)))])
+      (if transcoder (transcoded-port p transcoder) p)))
+
+  ;; Chez gives a transcoded custom port block buffering. A generic port
+  ;; can also forward explicit flush and clear requests to the codec.
+  (define (text-output out b-mode)
+    (define immediate? (eq? b-mode (buffer-mode none)))
+    (define (eol? ch) (memv ch '(#\newline #\return #\x85 #\x2028)))
+    (define (handle message . args)
+      (record-case (cons message args)
+        [port-name (p) "socket"]
+        [write-char (ch p)
+         (put-char out ch)
+         (when (or immediate? (eol? ch)) (flush-output-port out))]
+        [block-write (p str count)
+         (put-string out str 0 count)
+         (when (or immediate?
+                   (let loop ([i 0])
+                     (and (fx< i count) (or (eol? (string-ref str i)) (loop (fx+ i 1))))))
+           (flush-output-port out))]
+        [flush-output-port (p) (flush-output-port out)]
+        [clear-output-port (p) (clear-output-port out)]
+        [close-port (p) (close-port out) (mark-port-closed! p)]
+        [else (assertion-violation 'socket-output-port "unsupported port operation" message)]))
+    (make-output-port handle ""))
+
+  (define (open-output s b-mode transcoder)
+    (define (write! bv start count)
+      (with-socket 'socket-output-port s
+        (send-bytes 'socket-output-port s bv start (fx+ start count) #f #f)
+        count))
+    (let ([p (make-custom-binary-output-port "socket" write! #f #f (lambda () (socket-close! s)))])
+      (cond
+        [(not transcoder) p]
+        [(eq? b-mode (buffer-mode block)) (transcoded-port p transcoder)]
+        [else (text-output (transcoded-port p transcoder) b-mode)])))
 
   (define socket-input-port
     (case-lambda
       [(s) (socket-input-port s (buffer-mode block) #f)]
       [(s b-mode) (socket-input-port s b-mode #f)]
-      [(s b-mode transcoder) (open-port 'socket-input-port open-fd-input-port s b-mode transcoder)]))
+      [(s b-mode transcoder) (open-port 'socket-input-port open-input s b-mode transcoder)]))
 
   (define socket-output-port
     (case-lambda
       [(s) (socket-output-port s (buffer-mode block) #f)]
       [(s b-mode) (socket-output-port s b-mode #f)]
-      [(s b-mode transcoder) (open-port 'socket-output-port open-fd-output-port s b-mode transcoder)]))
+      [(s b-mode transcoder) (open-port 'socket-output-port open-output s b-mode transcoder)]))
 
-  ;; Darwin refuses setsockopt with EINVAL after both halves close. Only
-  ;; treat that as a broken pipe when the write filter confirms hangup.
-  (define (write-hangup? fd)
-    (let ([fds (make-bytevector poll-size 0)])
-      (bytevector-s32-native-set! fds poll-fd fd)
-      (bytevector-s16-native-set! fds poll-events pollout)
-      (let-values ([(n errno) (call-retrying-interrupted
-                                (lambda () (with-locked ([base fds]) (c-poll base 1 0))))])
-        (and (fxpositive? n) (fxlogtest (bytevector-s16-native-ref fds poll-revents) pollhup)))))
-
-  (define (set-send-timeout! who s value)
-    (let ([fd (socket-fd s)])
-      (let-values ([(n errno) (call-retrying-interrupted
-                                (lambda () (c-setsockopt fd sol-socket so-sndtimeo value timeval-size)))])
-        (cond
-          [(fxzero? n) #t]
-          [(and (fx= errno einval) (write-hangup? fd)) #f]
-          [else (system-error who errno (list s))]))))
-
-  ;; Darwin ignores MSG_DONTWAIT in the send-buffer wait. Space can shrink
-  ;; after poll, and a small peer buffer can prevent POLLOUT altogether.
-  ;; Limit the wait itself; a zero timeval would disable the timeout.
-  (define (bounded-send who s deadline previous send)
-    (let ([ms (if deadline (fxmin 10 (milliseconds-until deadline)) 10)]
-          [value (make-bytevector timeval-size 0)] [changed? #f])
-      (when (fxzero? ms) (system-error who etimedout (list s)))
-      (bytevector-uint-set! value timeval-usec (fx* ms 1000) (native-endianness) timeval-usec-size)
-      (with-interrupts-disabled
-        (dynamic-wind
-          void
-          (lambda ()
-            (set! changed? (set-send-timeout! who s value))
-            (if changed? (send) (values -1 epipe)))
-          (lambda ()
-            (when changed?
-              (set! changed? #f)
-              (set-send-timeout! who s previous)))))))
-
-  ;; SO_SNDTIMEO bounds each kernel wait, not the entire call. One
-  ;; low-water unit fits without another wait after partial progress.
-  (define (send-bytes who s bv start deadline cancel)
-    (define (send sent size)
-      (with-locked ([base bv])
-        (c-sendto (socket-fd s) (+ base sent) size (fxior msg-nosignal msg-dontwait) 0 0)))
-    (let* ([count (bytevector-length bv)]
-           [limit (and stream-send-low-water (eq? (socket-type s) 'stream)
-                       (int-option who (socket-fd s) stream-send-low-water))]
-           [previous (and limit (get-option who (socket-fd s) sol-socket so-sndtimeo timeval-size))])
-      (let loop ([sent start])
-        (let* ([left (fx- count sent)]
-               [n (transfer who s pollout deadline cancel
-                    (lambda ()
-                      (if limit
-                          (bounded-send who s deadline previous (lambda () (send sent (fxmin limit left))))
-                          (send sent left))))])
-          (when (fx< (fx+ sent n) count)
-            (when (fxzero? n) (system-error who epipe (list s)))
-            (loop (fx+ sent n)))))))
+  (define (send-bytes who s bv start end deadline cancel)
+    (let loop ([sent start])
+      (let ([n (transfer who s pollout deadline cancel
+                 (lambda ()
+                   (with-locked ([base bv])
+                     (c-sendto (socket-fd s) (+ base sent) (fx- end sent)
+                       (fxior msg-nosignal msg-dontwait) 0 0))))])
+        (when (fx< (fx+ sent n) end)
+          (when (fxzero? n) (system-error who epipe (list s)))
+          (loop (fx+ sent n))))))
 
   (define socket-send
     (case-lambda
@@ -428,7 +432,7 @@
        (define who 'socket-send)
        (with-socket who s
          (check-bytevector who bv)
-         (send-bytes who s bv 0 (make-deadline who seconds cancel) cancel))]))
+         (send-bytes who s bv 0 (bytevector-length bv) (make-deadline who seconds cancel) cancel))]))
 
   (define (filled bv n)
     (if (fx= n (bytevector-length bv)) bv (bytevector-truncate! bv n)))
@@ -437,6 +441,12 @@
     (if (and (fxzero? n) (not (eq? (socket-type s) 'datagram)))
         (eof-object)
         (filled bv n)))
+
+  (define (receive-bytes who s bv start count deadline cancel)
+    (transfer who s pollin deadline cancel
+      (lambda ()
+        (with-locked ([base bv])
+          (c-recvfrom (socket-fd s) (+ base start) count msg-dontwait 0 0)))))
 
   (define socket-receive
     (case-lambda
@@ -447,10 +457,7 @@
        (with-socket who s
          (check-size who size)
          (let* ([deadline (make-deadline who seconds cancel)] [bv (make-bytevector size)]
-                [n (transfer who s pollin deadline cancel
-                     (lambda ()
-                       (with-locked ([base bv])
-                         (c-recvfrom (socket-fd s) base size msg-dontwait 0 0))))])
+                [n (receive-bytes who s bv 0 size deadline cancel)])
            (received s bv n)))]))
 
   (define (check-cancellation who cancel)
@@ -545,28 +552,38 @@
       (with-mutex wait-lock (check-stop who s cancel))
       ready?))
 
-  ;; Linux can omit POLLOUT after Unix shutdown, and on Darwin a short
-  ;; write can fit before the socket reaches its low-water mark.
-  (define (transfer-wait-deadline s events deadline)
-    (if (and (fx= events pollout) (or stream-send-low-water (fx= (socket-family s) af-unix)))
-        (let ([probe (add-duration (current-time 'time-monotonic) (make-time 'time-duration 50000000 0))])
-          (if (and deadline (time<? deadline probe)) deadline probe))
-        deadline))
+  ;; A receiver can mask interrupts to keep incoming descriptors safe.
+  ;; A contended Chez mutex can then deadlock collection, so poll without
+  ;; registering a wake and check for close between waits. Linux may also
+  ;; omit POLLOUT on Unix shutdown even when a send would report EPIPE.
+  (define (wait-for-transfer who s events deadline cancel)
+    (disable-interrupts)
+    (let* ([masked? (fxpositive? (enable-interrupts))]
+           [until (if (or masked? (and (fx= events pollout) (fx= (socket-family s) af-unix)))
+                      (let ([probe (add-duration (current-time 'time-monotonic) (make-time 'time-duration 50000000 0))])
+                        (if (and deadline (time<? deadline probe)) deadline probe))
+                      deadline)])
+      (if masked?
+          (poll-until who s events -1 until)
+          (wait-ready who s events until cancel))))
 
-  ;; MSG_DONTWAIT is local to a call. O_NONBLOCK would affect every port
-  ;; sharing this connection, including ports in other threads.
-  (define (transfer who s events deadline cancel attempt)
+  (define (transfer-result who s events deadline cancel attempt)
     (let retry ()
       (check-stop who s cancel)
       (check-deadline who deadline cancel)
       (let-values ([(n errno) (attempt)])
         (cond
-          [(and n (or (socket? n) (fx>= n 0))) n]
+          [(not (failed? n)) (values n 0)]
           [(fx= errno eintr) (retry)]
           [(would-block? errno)
-           (wait-ready who s events (transfer-wait-deadline s events deadline) cancel)
+           (wait-for-transfer who s events deadline cancel)
            (retry)]
-          [else (system-error who errno (list s))]))))
+          [else (values #f errno)]))))
+
+  (define (transfer who s events deadline cancel attempt)
+    (let-values ([(n errno) (transfer-result who s events deadline cancel attempt)])
+      (unless n (system-error who errno (list s)))
+      n))
 
   (define (wait who s seconds events cancel)
     (with-socket who s

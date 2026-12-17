@@ -78,11 +78,10 @@
            (let-values ([(n errno) (c-getpeername (socket-fd s) (make-bytevector address-size)
                                                  (make-length-cell address-size))])
              (when (fx< n 0) (if (fx= errno enotconn) (wait) (fail errno))))])))
-    (set-blocking! who s #f)
+    (set-nonblocking! who s)
     (let-values ([(n errno) (with-locked ([base sa]) (c-connect (socket-fd s) base (bytevector-length sa)))])
       (when (and (fx< n 0) (not (fx= errno eisconn)))
-        (if (pending? errno) (wait) (fail errno))))
-    (set-blocking! who s #t))
+        (if (pending? errno) (wait) (fail errno)))))
 
   (define (connect who host port local-host local-port seconds cancel)
     (check-endpoint who host port 1)

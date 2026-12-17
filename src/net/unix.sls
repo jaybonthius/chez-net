@@ -165,15 +165,22 @@
           (when (fx< result 0) (address-error 'unix-socket-bind! address errno))))))
 
   (define (unix-socket-connect! s address)
-    (with-unix 'unix-socket-connect! s
-      (unless (descriptor-blocking? 'unix-socket-connect! (socket-fd s))
-        (assertion-violation 'unix-socket-connect! "a connection needs a blocking socket" s))
-      (let-values ([(sa sa-length) (address->sockaddr 'unix-socket-connect! (check-address 'unix-socket-connect! address))])
-        (let-values ([(result errno) (call-retrying-interrupted
-                                       (lambda ()
-                                         (with-locked ([sa-address sa])
-                                           (c-connect (socket-fd s) sa-address sa-length))))])
-          (when (fx< result 0) (address-error 'unix-socket-connect! address errno))))))
+    (define who 'unix-socket-connect!)
+    (with-unix who s
+      (unless (descriptor-blocking? who (socket-fd s))
+        (assertion-violation who "connect needs a blocking socket" s))
+      ;; A full Unix backlog has no pollable connect completion. Keep the
+      ;; descriptor blocking until the system has established the connection.
+      (let-values ([(sa length) (address->sockaddr who (check-address who address))])
+        (let-values ([(n errno)
+                      (call-retrying-interrupted
+                        (lambda ()
+                          (with-locked ([base sa])
+                            (let-values ([(n errno) (c-connect (socket-fd s) base length)])
+                              (when (and (fxzero? n) (eq? (socket-type s) 'stream))
+                                (set-nonblocking! who s))
+                              (values n errno)))))])
+          (when (fx< n 0) (address-error who address errno))))))
 
   (define (check-address who address)
     (when (empty-address? address)
@@ -196,26 +203,32 @@
         (unix-socket-connect! s address)
         s)))
 
+  ;; After the first successful sendmsg, a second control message would
+  ;; deliver a second set of descriptors. Only the unsent bytes remain.
+  (define (send-payload who s bv address attempt)
+    (let-values ([(n errno) (transfer-result who s pollout #f #f attempt)])
+      (unless n
+        (if address (address-error who address errno) (system-error who errno (list s))))
+      (when (fx< n (bytevector-length bv))
+        (send-bytes who s bv n (bytevector-length bv) #f #f))))
+
   (define (unix-socket-send-to s bv address)
     (define who 'unix-socket-send-to)
     (with-unix who s
       (check-bytevector who bv)
-      (let*-values ([(sa length) (address->sockaddr who (check-address who address))]
-                    [(n errno) (call-retrying-interrupted
-                                 (lambda ()
-                                   (with-locked ([base bv] [dest sa])
-                                     (c-sendto (socket-fd s) base (bytevector-length bv) msg-nosignal dest length))))])
-        (when (fx< n 0) (address-error who address errno))
-        (when (fx< n (bytevector-length bv)) (send-bytes who s bv n #f #f)))))
+      (let-values ([(sa length) (address->sockaddr who (check-address who address))])
+        (send-payload who s bv address
+          (lambda ()
+            (with-locked ([base bv] [dest sa])
+              (c-sendto (socket-fd s) base (bytevector-length bv) msg-nosignal dest length)))))))
 
   (define (receive-into who s size)
-    (let ([bv (make-bytevector size)] [sa (make-bytevector sockaddr-size)] [sa-length (make-length-cell sockaddr-size)])
-      (let-values ([(n errno) (call-retrying-interrupted
-                                (lambda ()
-                                  (with-locked ([base bv] [sa-address sa] [length-address sa-length])
-                                    (c-recvfrom (socket-fd s) base size 0 sa-address length-address))))])
-        (when (fx< n 0) (system-error who errno (list s)))
-        (values (received s bv n) (sockaddr->address sa (bytevector-u32-native-ref sa-length 0))))))
+    (let* ([bv (make-bytevector size)] [sa (make-bytevector sockaddr-size)] [sa-length (make-length-cell sockaddr-size)]
+           [n (transfer who s pollin #f #f
+                (lambda ()
+                  (with-locked ([base bv] [sa-address sa] [length-address sa-length])
+                    (c-recvfrom (socket-fd s) base size 0 sa-address length-address))))])
+      (values (received s bv n) (sockaddr->address sa (bytevector-u32-native-ref sa-length 0)))))
 
   (define (unix-socket-receive-from s size)
     (with-unix 'unix-socket-receive-from s
@@ -275,15 +288,11 @@
               (unless (null? fds)
                 (bytevector-s32-native-set! message at (car fds))
                 (loop (cdr fds) (fx+ at 4))))))
-        (let-values ([(n errno) (call-retrying-interrupted
-                                  (lambda ()
-                                    (with-locked ([base message] [data-address bv])
-                                      (fill-message! base data-address (bytevector-length bv) control-size sa-length)
-                                      (c-sendmsg (socket-fd s) base msg-nosignal))))])
-          (when (fx< n 0)
-            (if address (address-error who address errno) (system-error who errno (list s))))
-          (when (fx< n (bytevector-length bv))
-            (send-bytes who s bv n #f #f))))))
+        (send-payload who s bv address
+          (lambda ()
+            (with-locked ([base message] [data-address bv])
+              (fill-message! base data-address (bytevector-length bv) control-size sa-length)
+              (c-sendmsg (socket-fd s) base msg-nosignal)))))))
 
   (define (control-messages message control-length)
     (let loop ([at control-offset] [fds '()] [credentials #f])
@@ -362,10 +371,7 @@
     (with-unix who s
       (check-size who size)
       (let ([bv (make-bytevector size)] [message (message-buffer receive-control-size)])
-        (let-values ([(result errno) (call-retrying-interrupted
-                                       (lambda () (receive-message-once s bv message)))])
-          (unless result (system-error who errno (list s)))
-          result))))
+        (transfer who s pollin #f #f (lambda () (receive-message-once s bv message))))))
 
   (define (read-name who s get-name)
     (with-unix who s
@@ -421,16 +427,15 @@
       (check-passing-credentials 'unix-socket-pass-credentials-set! s)
       (set-int-option! 'unix-socket-pass-credentials-set! s so-passcred (if pass? 1 0))))
 
-  ;; Clearing O_NONBLOCK would affect every other holder. macOS cannot
-  ;; identify Unix listeners with SO_ACCEPTCONN, so an unconnected stream
-  ;; may retain the flag for accept.
+  ;; O_NONBLOCK belongs to the open file description, not the descriptor.
+  ;; Changing it on adoption would change every duplicate in other processes.
   (define (check-descriptor-mode who fd type)
-    (unless (or (descriptor-blocking? who fd)
-                (and (not (eq? type 'datagram))
-                     (let-values ([(n errno) (c-getpeername fd (make-bytevector sockaddr-size)
-                                               (make-length-cell sockaddr-size))])
-                       (and (fx< n 0) (fx= errno enotconn)))))
-      (assertion-violation who "a connection or datagram needs a blocking descriptor" fd)))
+    (let ([listener? (and (eq? type 'seqpacket) (not (fxzero? (int-option who fd so-acceptconn))))])
+      (if (or listener? (eq? type 'stream))
+          (when (descriptor-blocking? who fd)
+            (assertion-violation who "a stream or listener needs a nonblocking descriptor" fd))
+          (unless (descriptor-blocking? who fd)
+            (assertion-violation who "a packet socket needs a blocking descriptor" fd)))))
 
   ;; The family is read from the socket's own address: macOS has no
   ;; SO_DOMAIN.
@@ -446,7 +451,7 @@
       (let ([error (or (mark-cloexec! fd) (prepare-descriptor! fd))])
         (when error (system-error who error (list fd))))
       (close-dropped-sockets!)
-      (with-interrupts-disabled (own-descriptor fd af-unix type))))
+      (with-interrupts-disabled (adopt-descriptor fd type))))
 
   (record-writer (record-type-descriptor unix-credentials)
     (lambda (c p wr)

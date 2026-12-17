@@ -68,18 +68,18 @@
   (check-raises assertion-violation? (tcp-listen "::1" 65536))
   (check-raises assertion-violation? (tcp-connect-from "::1" 1 #f 0)))
 
-(test "TCP port copies stay blocking; only the socket owns its descriptor"
+(test "TCP ports outlive the socket and connected descriptors stay nonblocking"
   (let* ([server (tcp-listen "127.0.0.1" 0)] [client (tcp-connect "127.0.0.1" (port server))]
          [served (socket-accept server)] [in (socket-input-port served)] [out (socket-output-port client)])
-    (let ()
-      (define fcntl (foreign-procedure (__varargs_after 2) "fcntl" (int int int) int))
-      (for-each
-        (lambda (fd)
-          (check (fxlogtest (fcntl fd f-getfd 0) fd-cloexec))
-          (check (not (fxlogtest (fcntl fd f-getfl 0) o-nonblock))))
-        (list (socket-descriptor served) (socket-descriptor client)
-              (port-file-descriptor in) (port-file-descriptor out)))
-      (check (fxlogtest (fcntl (socket-descriptor server) f-getfd 0) fd-cloexec)))
+    (define fcntl (foreign-procedure (__varargs_after 2) "fcntl" (int int int) int))
+    (for-each
+      (lambda (s)
+        (check (fxlogtest (fcntl (socket-descriptor s) f-getfd 0) fd-cloexec))
+        (check (fxlogtest (fcntl (socket-descriptor s) f-getfl 0) o-nonblock)))
+      (list served client server))
+    (check (not (file-port? in)))
+    (check (not (file-port? out)))
+    (check-raises assertion-violation? (port-file-descriptor out))
     (socket-close! client)
     (put-bytevector out #vu8(1 2 3))
     (close-port out)
@@ -106,62 +106,7 @@
       (check-equal? #vu8(4) (socket-receive client 1 1))
       (for-each socket-close! (list client served server)))))
 
-(define port-timeout-usec 500000)
-
-(define (send-timeout fd)
-  (import (only (net private) get-option))
-  (get-option 'send-timeout fd sol-socket so-sndtimeo timeval-size))
-
-(define (use-port-timeout! fd)
-  (let ([value (make-bytevector timeval-size 0)]
-        [set (foreign-procedure "setsockopt" (int int int u8* unsigned-32) int)])
-    (bytevector-uint-set! value timeval-usec port-timeout-usec (native-endianness) timeval-usec-size)
-    (assert (zero? (set fd sol-socket so-sndtimeo value timeval-size)))
-    (send-timeout fd)))
-
-(define (check-before-port-timeout start)
-  (check (time<? (time-difference (current-time 'time-monotonic) start)
-                 (make-time 'time-duration (fx* port-timeout-usec 1000) 0))))
-
-(test "a writable observation that goes stale cannot pin a send or leave its port timed out"
-  (let* ([server (tcp-listen "127.0.0.1" 0)] [client (tcp-connect "127.0.0.1" (port server))]
-         [served (socket-accept server)] [out (socket-output-port client)] [fd (port-file-descriptor out)]
-         [original (use-port-timeout! fd)] [cancel (make-socket-cancellation)]
-         [data (make-bytevector (* 8 1024 1024) 55)])
-    (socket-send-buffer-size-set! client 8192)
-    (socket-receive-buffer-size-set! served 8192)
-    (socket-send client #vu8(7) 1)
-    (check-equal? original (send-timeout fd))
-    (check (socket-wait-output client 0))
-    (let ([start (current-time 'time-monotonic)])
-      (check-equal? 'etimedout (errno-raised (socket-send client data 0.05)))
-      (check-before-port-timeout start))
-    (check-equal? original (send-timeout fd))
-    (let* ([result 'pending] [start (current-time 'time-monotonic)]
-           [writer (fork-thread
-                     (lambda () (set! result (errno-raised (socket-send client data #f cancel)))))])
-      (check (not (socket-wait-output client 0.02)))
-      (socket-cancel! cancel)
-      (thread-join writer)
-      (check-before-port-timeout start)
-      (check-equal? 'ecanceled result))
-    (check-equal? original (send-timeout fd))
-    ;; The writer must have returned before the peer makes any room.
-    (let ([reader (fork-thread
-                    (lambda ()
-                      (let* ([in (socket-input-port served)] [received (get-bytevector-all in)])
-                        (check-equal? 7 (bytevector-u8-ref received 0))
-                        (check-equal? 3 (bytevector-u8-ref received (fx- (bytevector-length received) 1)))
-                        (close-port in))))])
-      (check (socket-wait-output client 1))
-      (put-u8 out 3)
-      (flush-output-port out)
-      (socket-shutdown-output! client)
-      (thread-join reader))
-    (close-port out)
-    (for-each socket-close! (list client served server))))
-
-(test "a timed-out TCP send leaves its port blocking and the transferred prefix intact"
+(test "a timed-out TCP send leaves its descriptor nonblocking and the transferred prefix intact"
   (let* ([server (tcp-listen "127.0.0.1" 0)] [client (tcp-connect "127.0.0.1" (port server))]
          [served (socket-accept server)] [out (socket-output-port client)]
          [in (socket-input-port served)] [data (make-bytevector (* 8 1024 1024) 23)])
@@ -170,11 +115,17 @@
     (check-equal? 'etimedout (errno-raised (socket-send client data 0.1)))
     (let ()
       (define fcntl (foreign-procedure (__varargs_after 2) "fcntl" (int int int) int))
-      (check (not (fxlogtest (fcntl (port-file-descriptor out) f-getfl 0) o-nonblock))))
-    (socket-shutdown-output! client)
-    (let ([prefix (get-bytevector-all in)])
-      (check (< 0 (bytevector-length prefix) (bytevector-length data)))
-      (check-equal? (make-bytevector (bytevector-length prefix) 23) prefix))
+      (check (fxlogtest (fcntl (socket-descriptor client) f-getfl 0) o-nonblock)))
+    (let* ([bytes #f] [reader (fork-thread (lambda () (set! bytes (get-bytevector-all in))))])
+      (check (socket-wait-output client 1))
+      (put-u8 out 24)
+      (flush-output-port out)
+      (socket-shutdown-output! client)
+      (thread-join reader)
+      (let* ([n (bytevector-length bytes)] [expected (make-bytevector n 23)])
+        (check (< 1 n (fx+ (bytevector-length data) 1)))
+        (bytevector-u8-set! expected (fx- n 1) 24)
+        (check-equal? expected bytes)))
     (close-port in)
     (close-port out)
     (for-each socket-close! (list client served server))))

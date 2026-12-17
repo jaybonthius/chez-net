@@ -172,6 +172,46 @@
     (socket-close! a)
     (socket-close! b)))
 
+(test "backpressure delivers one descriptor, one payload and no repeated control message"
+  (define send (foreign-procedure __errno "send" (int u8* size_t int) ssize_t))
+  (let-values ([(a b) (unix-socket-pair (unix-socket-type stream))]
+               [(x y) (unix-socket-pair (unix-socket-type stream))])
+    (socket-send-buffer-size-set! a 8192)
+    (let* ([fd (socket-descriptor a)] [prefix (make-bytevector 8192 11)] [payload (make-bytevector 1048576 12)]
+           [queued (begin
+                     (assert (fxlogtest o-nonblock (fcntl fd f-getfl 0)))
+                     (let fill ([n 0])
+                       (let-values ([(sent errno) (send fd prefix (bytevector-length prefix) msg-nosignal)])
+                         (cond
+                           [(fx> sent 0) (fill (fx+ n sent))]
+                           [(memv errno (list eagain ewouldblock)) n]
+                           [else (error 'send "could not fill stream" errno)]))))]
+           [writer (fork-thread
+                     (lambda ()
+                       (unix-socket-send-message a payload (list (socket-descriptor x)))
+                       (socket-shutdown-output! a)))])
+      (check (not (socket-wait-output a 0.02)))
+      (let loop ([left queued])
+        (when (positive? left)
+          (let ([part (socket-receive b left 2)])
+            (check-equal? (make-bytevector (bytevector-length part) 11) part)
+            (loop (- left (bytevector-length part))))))
+      (let loop ([n 0] [fds '()])
+        (let-values ([(part more) (receive-message b 16384)])
+          (cond
+            [(eof-object? part)
+             (check-equal? (bytevector-length payload) n)
+             (check-equal? 1 (length fds))
+             (let ([adopted (descriptor->unix-socket (car fds))])
+               (socket-send adopted #vu8(13))
+               (check-equal? #vu8(13) (socket-receive y 1 1))
+               (socket-close! adopted))]
+            [else
+             (check-equal? (make-bytevector (bytevector-length part) 12) part)
+             (loop (+ n (bytevector-length part)) (append more fds))])))
+      (thread-join writer))
+    (for-each socket-close! (list a b x y))))
+
 (test "descriptors sent with a megabyte on a stream arrive with its first bytes; the rest follows"
   (let-values ([(a b) (unix-socket-pair (unix-socket-type stream))])
     (let* ([size (* 1024 1024)]

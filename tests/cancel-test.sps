@@ -71,7 +71,7 @@
       (lambda ()
         (socket-send-buffer-size-set! a 8192)
         (let ([fd (socket-descriptor a)] [bytes (make-bytevector (* 8 1024 1024) 1)])
-          (assert (zero? (fcntl fd f-setfl (fxior (fcntl fd f-getfl 0) o-nonblock))))
+          (assert (fxlogtest (fcntl fd f-getfl 0) o-nonblock))
           (assert (not (send-error fd bytes)))
           (assert (full? (send-error fd bytes)))
           (assert (zero? (shutdown (socket-descriptor b) shut-rd)))
@@ -163,3 +163,65 @@
       (test "peer input shutdown leaves a full datagram sender waiting for its deadline"
         (check-equal? 'etimedout
           (blocked-packet (unix-socket-type datagram) (lambda (a b cancel n) (socket-shutdown-input! b)))))))
+
+(test "writability can go stale before even a one-byte send"
+  (define send (foreign-procedure __collect_safe __errno "send" (int uptr size_t int) ssize_t))
+  (define set-option (foreign-procedure "setsockopt" (int int int u8* unsigned-32) int))
+  (define fcntl (foreign-procedure (__varargs_after 2) "fcntl" (int int int) int))
+  (let-values ([(a b) (unix-socket-pair (unix-socket-type stream))])
+    (let ([fd (socket-descriptor a)] [guard-time (make-bytevector timeval-size 0)]
+          [byte (make-immobile-bytevector 1 17)])
+      (define (send-one)
+        (let-values ([(n errno) (send fd (object->reference-address byte) 1 msg-nosignal)])
+          (keep-live byte)
+          (cond [(fx= n 1) #t]
+                [(and (fx< n 0) (memv errno (list eagain ewouldblock))) #f]
+                [else (error 'send "unexpected result" n errno)])))
+      (socket-send-buffer-size-set! a 8192)
+      ;; A blocking descriptor must fail this test rather than hang the process.
+      (bytevector-uint-set! guard-time timeval-usec 500000 (native-endianness) timeval-usec-size)
+      (assert (zero? (set-option fd sol-socket so-sndtimeo guard-time timeval-size)))
+      (check (socket-wait-output a 0))
+      (let ([queued (let fill ([n 0]) (if (send-one) (fill (fx+ n 1)) n))])
+        (check (positive? queued))
+        (check (fxlogtest o-nonblock (fcntl fd f-getfl 0)))
+        (check (not (send-one)))
+        (check-equal? 'etimedout (errno-raised (socket-send a #vu8(18) 0.05)))
+        (let* ([cancel (make-socket-cancellation)] [result 'pending]
+               [writer (fork-thread
+                         (lambda () (set! result (errno-raised (socket-send a #vu8(19) #f cancel)))))])
+          (check (not (socket-wait-output a 0.02)))
+          (socket-cancel! cancel)
+          (thread-join writer)
+          (check-equal? 'ecanceled result))
+        (let ([in (socket-input-port b)] [out (socket-output-port a (buffer-mode none))])
+          (check-equal? (make-bytevector queued 17) (get-bytevector-n in queued))
+          (put-u8 out 20)
+          (socket-send a #vu8(21) 1)
+          (socket-shutdown-output! a)
+          (check-equal? #vu8(20 21) (get-bytevector-all in))
+          (close-port out)
+          (close-port in))))
+    (for-each socket-close! (list a b))))
+
+(define (slow-drain cancel)
+  (let-values ([(a b) (unix-socket-pair (unix-socket-type stream))])
+    (socket-send-buffer-size-set! a 8192)
+    (check-equal? 'etimedout (errno-raised (socket-send a (make-bytevector (* 8 1024 1024) 1) 0.05)))
+    (let* ([result 'pending]
+           [writer (fork-thread
+                     (lambda ()
+                       (set! result (errno-raised (socket-send a (make-bytevector 100 2)
+                                                   (and (not cancel) 0.05) cancel)))))])
+      ;; A partial read can wake a sender without reaching the low-water mark.
+      (do ([i 0 (fx+ i 1)]) ((fx= i 100))
+        (check-equal? #vu8(1) (socket-receive b 1 1))
+        (check (not (socket-wait-output a 0.002)))
+        (when (and cancel (fx= i 9)) (socket-cancel! cancel)))
+      (thread-join writer)
+      (for-each socket-close! (list a b))
+      result)))
+
+(test "a peer draining one byte at a time cannot restart a send deadline or postpone cancellation"
+  (check-equal? 'etimedout (slow-drain #f))
+  (check-equal? 'ecanceled (slow-drain (make-socket-cancellation))))

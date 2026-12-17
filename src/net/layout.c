@@ -532,8 +532,6 @@ int main(void)
     CONSTANT("poll-size", sizeof(struct pollfd));
     OFFSET("poll-fd", struct pollfd, fd);
     OFFSET("poll-events", struct pollfd, events);
-    OFFSET("poll-revents", struct pollfd, revents);
-    CONSTANT("pollhup", POLLHUP);
     CONSTANT("af-unix", AF_UNIX);
     CONSTANT("sock-stream", SOCK_STREAM);
     CONSTANT("sock-dgram", SOCK_DGRAM);
@@ -546,11 +544,6 @@ int main(void)
     CONSTANT("timeval-size", sizeof(struct timeval));
     OFFSET("timeval-usec", struct timeval, tv_usec);
     CONSTANT("timeval-usec-size", sizeof(((struct timeval *)0)->tv_usec));
-#ifdef __APPLE__
-    CONSTANT("stream-send-low-water", SO_SNDLOWAT);
-#else
-    ABSENT("stream-send-low-water");
-#endif
     CONSTANT("so-rcvbuf", SO_RCVBUF);
     CONSTANT("scm-rights", SCM_RIGHTS);
     CONSTANT("msg-trunc", MSG_TRUNC);

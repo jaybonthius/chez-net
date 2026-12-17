@@ -70,3 +70,19 @@
     (check-equal? before (open-descriptor-count))))
 
 (delete-directory folder)
+
+(test "collection releases a dropped port, not the socket or a surviving port"
+  (let ([before (open-descriptor-count)])
+    (let-values ([(a b) (unix-socket-pair (unix-socket-type stream))])
+      (let ([in (socket-input-port a)])
+        (socket-output-port a)
+        (socket-close! a)
+        (collect-everything)
+        (socket-close! (make-unix-socket (unix-socket-type stream)))
+        (check-equal? (+ before 2) (open-descriptor-count))
+        (socket-send b #vu8(8))
+        (check-equal? 8 (get-u8 in))
+        (close-port in)
+        (check (eof-object? (socket-receive b 1 1)))
+        (socket-close! b)))
+    (check-equal? before (open-descriptor-count))))

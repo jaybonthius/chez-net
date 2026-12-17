@@ -119,7 +119,12 @@
       (lambda ()
         (set! previous (signal sigpipe sig-default))
         (assert (not (= previous -1))))
-      (lambda () (check-equal? 'epipe (errno-raised (socket-send s #vu8(1) 1))))
+      (lambda ()
+        (check-equal? 'epipe (errno-raised (socket-send s #vu8(1) 1)))
+        (let ([out (socket-output-port s (buffer-mode none))])
+          (check-equal? 'epipe (errno-raised (put-u8 out 1)))
+          (clear-output-port out)
+          (close-port out)))
       (lambda () (check-equal? sig-default (signal sigpipe previous))))))
 
 (test "a Unix client closes before accept"
@@ -317,6 +322,65 @@
     (socket-close! server)
     (delete-file path)))
 
+(test "binary input may be buffered after the descriptor stops reporting readiness"
+  (let-values ([(a b) (unix-socket-pair (unix-socket-type stream))])
+    (let ([in (socket-input-port a)])
+      (check-raises i/o-error? (input-port-ready? in))
+      (socket-send b #vu8(1 2))
+      (check-equal? 1 (get-u8 in))
+      (check (positive? (port-input-count in)))
+      (check (not (socket-wait-input a 0)))
+      (check-equal? 2 (get-u8 in))
+      (socket-close! a)
+      (socket-close! b)
+      (check (eof-object? (get-u8 in)))
+      (close-port in))))
+
+(test "line and unbuffered text ports flush multibyte characters and close independently"
+  (let-values ([(a b) (unix-socket-pair (unix-socket-type stream))])
+    (let ([line (socket-output-port a (buffer-mode line) text)]
+          [direct (socket-output-port a (buffer-mode none) text)]
+          [in (socket-input-port b (buffer-mode block) text)])
+      (put-string line "界")
+      (check (not (socket-wait-input b 0)))
+      (put-char line #\newline)
+      (check (socket-wait-input b 1))
+      (check-equal? "界" (get-line in))
+      (put-string line "☃")
+      (flush-output-port line)
+      (check (socket-wait-input b 1))
+      (check (char=? #\☃ (lookahead-char in)))
+      (check (char=? #\☃ (get-char in)))
+      (put-string line "discard")
+      (clear-output-port line)
+      (put-string line "à")
+      (close-port line)
+      (check (socket-wait-input b 1))
+      (check (char=? #\à (get-char in)))
+      (socket-close! a)
+      (put-string direct "🚀")
+      (check (socket-wait-input b 1))
+      (close-port direct)
+      (check (char=? #\🚀 (get-char in)))
+      (check (eof-object? (get-char in)))
+      (close-port in)
+      (socket-close! b))))
+
+(test "an unbuffered UTF-8 reader combines split bytes and leaves the following character in the socket"
+  (let-values ([(a b) (unix-socket-pair (unix-socket-type stream))])
+    (let ([in (socket-input-port a (buffer-mode none) text)])
+      (socket-send b #vu8(226 152))
+      (socket-send b #vu8(131 65))
+      (check-equal? #\☃ (lookahead-char in))
+      (check-equal? #\☃ (get-char in))
+      (check (socket-wait-input a 0))
+      (check-equal? #\A (get-char in))
+      (socket-shutdown-output! b)
+      (check (eof-object? (lookahead-char in)))
+      (check (eof-object? (get-char in)))
+      (close-port in))
+    (for-each socket-close! (list a b))))
+
 (test "socket-wait-input sees the socket, not a port's buffer: input-port-ready? does"
   (let-values ([(a b) (unix-socket-pair (unix-socket-type stream))])
     (socket-send b (string->utf8 "one\ntwo\n"))
@@ -439,20 +503,29 @@
           (check-equal? 'econnrefused (errno-of client)))
         (check-equal? 0 (unlink (bytevector-append raw-path (bytevector 0)))))))
 
-(test "every descriptor the library makes is close-on-exec: sockets, accepted sockets, pairs and port copies"
+(define (open-fds)
+  (filter (lambda (fd) (and (fixnum? fd) (fx>= (fcntl fd f-getfd 0) 0)))
+          (map string->number (directory-list "/dev/fd"))))
+
+(test "Unix streams are nonblocking and close-on-exec; their ports are not file ports"
   (let* ([path (in-folder "cloexec")] [server (unix-listen path)] [client (unix-connect path)]
          [served (socket-accept server)])
-    (let-values ([(a b) (unix-socket-pair (unix-socket-type datagram))])
-      (let ([in (socket-input-port served)] [out (socket-output-port client)])
-        (check (for-all close-on-exec?
-                 (list (socket-descriptor server) (socket-descriptor client)
-                       (socket-descriptor served) (socket-descriptor a) (socket-descriptor b)
-                       (port-file-descriptor in) (port-file-descriptor out))))
-        (check (not (= (port-file-descriptor in) (socket-descriptor served))))
+    (let-values ([(a b) (unix-socket-pair (unix-socket-type stream))]
+                 [(d e) (unix-socket-pair (unix-socket-type datagram))])
+      (let* ([before (open-fds)] [in (socket-input-port served)] [out (socket-output-port client)]
+             [copies (remp (lambda (fd) (memv fd before)) (open-fds))])
+        (check-equal? 2 (length copies))
+        (check (for-all close-on-exec? copies))
+        (for-each (lambda (s) (check (close-on-exec? (socket-descriptor s))))
+                  (list server client served a b d e))
+        (for-each (lambda (s) (check (fxlogtest o-nonblock (fcntl (socket-descriptor s) f-getfl 0))))
+                  (list server client served a b))
+        (check (not (file-port? in)))
+        (check (not (file-port? out)))
+        (check-raises assertion-violation? (port-file-descriptor in))
         (close-port in)
         (close-port out))
-      (socket-close! a)
-      (socket-close! b))
+      (for-each socket-close! (list a b d e)))
     (for-each socket-close! (list client served server))
     (delete-file path)))
 
@@ -544,22 +617,38 @@
       (for-each socket-close! (list served client server)))
     (delete-file path)))
 
-(test "rejecting a nonblocking connection leaves ownership and shared file flags with its caller"
-  (for-each
-    (lambda (type)
-      (let-values ([(a b) (unix-socket-pair type)])
-        (let* ([original (socket-descriptor a)] [fd ((foreign-procedure "dup" (int) int) original)]
-               [flags (fxior (fcntl fd f-getfl 0) o-nonblock)])
-          (check-equal? 0 (fcntl fd f-setfl flags))
-          (check-raises assertion-violation? (descriptor->unix-socket fd))
-          (check-equal? flags (fcntl original f-getfl 0))
-          (check-equal? flags (fcntl fd f-getfl 0))
-          (check (not (close-on-exec? fd)))
-          (check-equal? 0 ((foreign-procedure "close" (int) int) fd)))
-        (for-each socket-close! (list a b))))
-    '(stream datagram)))
+(define (check-rejected-copy original flags)
+  (let ([fd ((foreign-procedure "dup" (int) int) original)])
+    (check-raises assertion-violation? (descriptor->unix-socket fd))
+    (check-equal? flags (fcntl original f-getfl 0))
+    (check-equal? flags (fcntl fd f-getfl 0))
+    (check (not (close-on-exec? fd)))
+    (check-equal? 0 ((foreign-procedure "close" (int) int) fd))))
 
-(test "an inherited nonblocking listener stays nonblocking and yields blocking connections"
+(test "rejecting an incompatible descriptor leaves its flags and ownership with the caller"
+  (let ([pair (foreign-procedure "socketpair" (int int int u8*) int)]
+        [close (foreign-procedure "close" (int) int)] [fds (make-bytevector 8)])
+    (assert (zero? (pair af-unix sock-stream 0 fds)))
+    (let ([fd (bytevector-s32-native-ref fds 0)])
+      (check-rejected-copy fd (fcntl fd f-getfl 0))
+      (close fd)
+      (close (bytevector-s32-native-ref fds 4))))
+  (let-values ([(a b) (unix-socket-pair (unix-socket-type datagram))])
+    (let* ([fd (socket-descriptor a)] [flags (fxior (fcntl fd f-getfl 0) o-nonblock)])
+      (check-equal? 0 (fcntl fd f-setfl flags))
+      (check-rejected-copy fd flags))
+    (for-each socket-close! (list a b))))
+
+(test "adopting an unconnected nonblocking stream cannot switch its other holder to blocking"
+  (let* ([original (make-unix-socket (unix-socket-type stream))] [fd (socket-descriptor original)]
+         [flags (fxior (fcntl fd f-getfl 0) o-nonblock)])
+    (check-equal? 0 (fcntl fd f-setfl flags))
+    (let ([copy (descriptor->unix-socket ((foreign-procedure "dup" (int) int) fd))])
+      (check-raises assertion-violation? (unix-socket-connect! copy (in-folder "unconnected")))
+      (check-equal? flags (fcntl fd f-getfl 0))
+      (for-each socket-close! (list original copy)))))
+
+(test "an inherited nonblocking listener stays nonblocking and yields nonblocking connections"
   (let* ([path (in-folder "nonblocking")] [original (unix-listen path)]
          [fd ((foreign-procedure "dup" (int) int) (socket-descriptor original))]
          [server (descriptor->unix-socket fd)])
@@ -567,20 +656,44 @@
     (check-equal? 'etimedout (errno-raised (socket-accept server 0.01)))
     (let* ([client (unix-connect path)] [served (socket-accept server 2)])
       (check (fxlogtest o-nonblock (fcntl (socket-descriptor original) f-getfl 0)))
-      (check (not (fxlogtest o-nonblock (fcntl (socket-descriptor served) f-getfl 0))))
+      (check (fxlogtest o-nonblock (fcntl (socket-descriptor served) f-getfl 0)))
       (for-each socket-close! (list original server client served)))
     (delete-file path)))
 
-(test "an inherited blocking listener accepts with a deadline and returns blocking connections"
+(test "a blocking listener cannot be adopted behind another holder"
   (let* ([path (in-folder "adopted")] [original (unix-listen path)]
          [fd ((foreign-procedure "dup" (int) int) (socket-descriptor original))])
     (socket-close! original)
-    (check-equal? 0 (fcntl fd f-setfl (fxand (fcntl fd f-getfl 0) (fxnot o-nonblock))))
-    (let ([server (descriptor->unix-socket fd)])
-      (check-equal? 'etimedout (errno-raised (socket-accept server 0.01)))
-      (let* ([client (unix-connect path)] [served (socket-accept server 2)])
-        (check (not (fxlogtest o-nonblock (fcntl (socket-descriptor served) f-getfl 0))))
-        (for-each socket-close! (list server client served))))
+    (let ([flags (fxand (fcntl fd f-getfl 0) (fxnot o-nonblock))])
+      (check-equal? 0 (fcntl fd f-setfl flags))
+      (check-rejected-copy fd flags))
+    (check-equal? 0 ((foreign-procedure "close" (int) int) fd))
+    (delete-file path)))
+
+(test-with (seqpacket) "adopted sequenced-packet connections stay blocking; only nonblocking listeners can accept"
+  (define dup (foreign-procedure "dup" (int) int))
+  (let* ([path (in-folder "adopted-packets")] [server (make-unix-socket (unix-socket-type seqpacket))]
+         [fd (socket-descriptor server)] [flags (fcntl fd f-getfl 0)])
+    (unix-socket-bind! server path)
+    (let ([copy (descriptor->unix-socket (dup fd))])
+      (check-raises assertion-violation? (socket-listen! copy))
+      (check-equal? flags (fcntl fd f-getfl 0))
+      (check-equal? flags (fcntl (socket-descriptor copy) f-getfl 0))
+      (socket-close! copy))
+    (socket-listen! server)
+    (let ([listener (descriptor->unix-socket (dup fd))]
+          [client (make-unix-socket (unix-socket-type seqpacket))])
+      (unix-socket-connect! client path)
+      (let* ([served (socket-accept listener 1)] [copy (descriptor->unix-socket (dup (socket-descriptor served)))])
+        (check (not (fxlogtest o-nonblock (fcntl (socket-descriptor copy) f-getfl 0))))
+        (socket-send copy #vu8(1 2))
+        (check-equal? #vu8(1 2) (socket-receive client 10 1))
+        (for-each socket-close! (list copy served client listener))))
+    (let ([raw (dup fd)])
+      (socket-close! server)
+      (check-equal? 0 (fcntl raw f-setfl flags))
+      (check-rejected-copy raw flags)
+      (check-equal? 0 ((foreign-procedure "close" (int) int) raw)))
     (delete-file path)))
 
 (delete-directory folder)
