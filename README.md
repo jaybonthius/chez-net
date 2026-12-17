@@ -48,11 +48,13 @@ Hosts are nonempty strings without NUL: host names, IPv4 literals or IPv6 litera
 
 `cancel` is `#f` or a token from `(make-socket-cancellation)`. `(socket-cancel! token)` wakes every operation using it. The token stays canceled; use a fresh one for the next attempt. `socket-cancellation?` recognizes tokens. Cancellation leaves an established socket open.
 
+`socket-send` checks cancellation and the deadline before each attempt, including after a wait. If the kernel accepts the remaining bytes during the final attempt, the call succeeds even if cancellation or the deadline intervenes. After a failed send, do not replay the entire bytevector: the peer may already have received a prefix.
+
 Up to eight threads call `getaddrinfo` at once. A canceled or timed-out caller leaves immediately, even while waiting for a slot. A running lookup keeps its slot until the system returns. Its thread frees the result even if nobody waits for it. Literal addresses accepted by `inet_pton` bypass the resolver.
 
 ### Ports and readiness
 
-Use `socket-descriptor` for system calls. Socket ports are Scheme adapters, not file ports: `file-port?` returns `#f` and `port-file-descriptor` raises `&assertion`. A read or write waits in the calling thread. Use `socket-receive` and `socket-send` directly when you need a deadline or cancellation.
+Use `socket-descriptor` for system calls. Socket ports are Scheme adapters, not file ports: `file-port?` returns `#f` and `port-file-descriptor` raises `&assertion`. A read or write waits in the calling thread. Use `socket-receive` and `socket-send` directly when you need a deadline or cancellation. A datagram port treats a zero-byte read as EOF; `socket-receive` returns an empty bytevector for an empty datagram.
 
 While `s` is open, check for buffered bytes before waiting on its socket. For a binary input port `in`:
 

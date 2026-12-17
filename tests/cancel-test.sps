@@ -225,3 +225,28 @@
 (test "a peer draining one byte at a time cannot restart a send deadline or postpone cancellation"
   (check-equal? 'etimedout (slow-drain #f))
   (check-equal? 'ecanceled (slow-drain (make-socket-cancellation))))
+
+(define (check-datagram-port-shutdown shutdown)
+  (let-values ([(a b) (unix-socket-pair (unix-socket-type datagram))]
+               [(notify observer) (unix-socket-pair (unix-socket-type stream))])
+    (let* ([in (socket-input-port a)] [result #f]
+           [reader (fork-thread
+                     (lambda ()
+                       (socket-send notify #vu8(1))
+                       (set! result (guard (c [#t c]) (get-u8 in)))
+                       (socket-send notify #vu8(2))))])
+      (check-equal? #vu8(1) (socket-receive observer 1 1))
+      (check (not (socket-wait-input observer 0.02)))
+      (shutdown a)
+      (check-equal? #vu8(2) (socket-receive observer 1 1))
+      (thread-join reader)
+      (when (condition? result) (raise result))
+      (check (eof-object? result))
+      (close-port in))
+    (for-each socket-close! (list a b notify observer))))
+
+(test "input shutdown returns EOF to a blocked datagram port"
+  (check-datagram-port-shutdown socket-shutdown-input!))
+
+(test "full shutdown returns EOF to a blocked datagram port"
+  (check-datagram-port-shutdown socket-shutdown!))

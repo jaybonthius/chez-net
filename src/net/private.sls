@@ -361,9 +361,12 @@
 
   (define (open-input s b-mode transcoder)
     (define single? (and transcoder (eq? b-mode (buffer-mode none))))
+    ;; After datagram input shutdown Linux reports POLLIN but a nonblocking
+    ;; receive returns EAGAIN. A blocking receive reports EOF instead.
+    (define flags (if (eq? (socket-type s) 'datagram) 0 msg-dontwait))
     (define (read! bv start count)
       (with-socket 'socket-input-port s
-        (receive-bytes 'socket-input-port s bv start (if single? (fxmin 1 count) count) #f #f)))
+        (receive-bytes 'socket-input-port s bv start (if single? (fxmin 1 count) count) flags #f #f)))
     (let ([p (make-custom-binary-input-port "socket" read! #f #f (lambda () (socket-close! s)))])
       (if transcoder (transcoded-port p transcoder) p)))
 
@@ -442,11 +445,11 @@
         (eof-object)
         (filled bv n)))
 
-  (define (receive-bytes who s bv start count deadline cancel)
+  (define (receive-bytes who s bv start count flags deadline cancel)
     (transfer who s pollin deadline cancel
       (lambda ()
         (with-locked ([base bv])
-          (c-recvfrom (socket-fd s) (+ base start) count msg-dontwait 0 0)))))
+          (c-recvfrom (socket-fd s) (+ base start) count flags 0 0)))))
 
   (define socket-receive
     (case-lambda
@@ -457,7 +460,7 @@
        (with-socket who s
          (check-size who size)
          (let* ([deadline (make-deadline who seconds cancel)] [bv (make-bytevector size)]
-                [n (receive-bytes who s bv 0 size deadline cancel)])
+                [n (receive-bytes who s bv 0 size msg-dontwait deadline cancel)])
            (received s bv n)))]))
 
   (define (check-cancellation who cancel)
