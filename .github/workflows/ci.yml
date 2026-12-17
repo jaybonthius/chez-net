@@ -17,14 +17,14 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          path: chez-unix-socket
+          path: chez-net
       - uses: actions/checkout@v7
         with:
           repository: jaybonthius/chez-test
           path: chez-test
       - uses: jaybonthius/setup-chez-scheme@v1
       - run: make deps build
-        working-directory: chez-unix-socket
+        working-directory: chez-net
       - run: make -k test
-        working-directory: chez-unix-socket
+        working-directory: chez-net
         timeout-minutes: 15

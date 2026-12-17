@@ -41,7 +41,7 @@
 
 (define generated
   (let ()
-    (include "build/unix-socket/layout.ss")
+    (include "build/net/layout.ss")
     (let ([m (make-ftype-pointer msghdr 0)])
       (define (at p) (ftype-pointer-address p))
       (make-system-layout

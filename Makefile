@@ -12,15 +12,14 @@ deps:
 	$(MAKE) -C $(TEST_DIR) SCHEME=$(SCHEME) CAP='$(CAP)' build
 
 # The numbers and struct layouts differ between systems and machines, so
-# a C program compiled where the library runs writes them. (unix-socket)
-# includes the file from its own folder or from the working folder.
-LAYOUT ?= build/unix-socket/layout.ss
+# generate them from the local headers.
+LAYOUT ?= build/net/layout.ss
 
 layout: $(LAYOUT)
 
-$(LAYOUT): src/unix-socket/layout.c
+$(LAYOUT): src/net/layout.c
 	@mkdir -p $(dir $@)
-	$(CC) -o $(basename $@) src/unix-socket/layout.c
+	$(CC) -o $(basename $@) src/net/layout.c
 	$(basename $@) > $@.new && mv $@.new $@
 
 # Phony so that Chez, which tracks what each object was built against,

@@ -1,4 +1,4 @@
-(import (chezscheme) (test) (unix-socket))
+(import (chezscheme) (test) (net) (net unix))
 
 (define (open-descriptor-count) (length (directory-list "/dev/fd")))
 
@@ -9,22 +9,22 @@
   (let ([before (open-descriptor-count)])
     (do ([i 0 (fx+ i 1)]) ((fx= i 200)) (unix-socket-pair (unix-socket-type stream)))
     (collect-everything)
-    (unix-socket-close! (make-unix-socket (unix-socket-type stream)))
+    (socket-close! (make-unix-socket (unix-socket-type stream)))
     (check-equal? before (open-descriptor-count))))
 
 (test "a socket dropped with its ports closed ends the connection for its peer"
   (let ([b (let-values ([(a b) (unix-socket-pair (unix-socket-type stream))])
-             (close-port (unix-socket-input-port a))
-             (close-port (unix-socket-output-port a))
+             (close-port (socket-input-port a))
+             (close-port (socket-output-port a))
              b)])
     (collect-everything)
-    (unix-socket-close! (make-unix-socket (unix-socket-type stream)))
-    (check-equal? #t (unix-socket-wait-input b 1))
-    (check (eof-object? (unix-socket-receive b 10)))
-    (unix-socket-close! b)))
+    (socket-close! (make-unix-socket (unix-socket-type stream)))
+    (check-equal? #t (socket-wait-input b 1))
+    (check (eof-object? (socket-receive b 10)))
+    (socket-close! b)))
 
 (define folder
-  (let ([f (format "~a/chez-unix-socket-lifetime-~a" (or (getenv "TMPDIR") "/tmp") (get-process-id))])
+  (let ([f (format "~a/chez-net-lifetime-~a" (or (getenv "TMPDIR") "/tmp") (get-process-id))])
     (mkdir f)
     f))
 
@@ -33,8 +33,8 @@
 ;; The README's handler: a failed write leaves the output port's buffer full,
 ;; so it is cleared before the port is closed.
 (define (serve client)
-  (let ([in (unix-socket-input-port client (buffer-mode block) text)]
-        [out (unix-socket-output-port client (buffer-mode block) text)])
+  (let ([in (socket-input-port client (buffer-mode block) text)]
+        [out (socket-output-port client (buffer-mode block) text)])
     (dynamic-wind
       void
       (lambda ()
@@ -44,7 +44,7 @@
         (clear-output-port out)
         (close-port out)
         (close-port in)
-        (unix-socket-close! client)))))
+        (socket-close! client)))))
 
 (test "the README's server leaves no descriptor open when its clients leave before the answer"
   (let* ([path (string-append folder "/server")] [before (open-descriptor-count)] [clients 50]
@@ -53,16 +53,16 @@
          [acceptor (fork-thread
                      (lambda ()
                        (do ([i 0 (fx+ i 1)]) ((fx= i clients))
-                         (let ([client (unix-socket-accept server)])
+                         (let ([client (socket-accept server)])
                            (guard (c [(i/o-error? c) (set! failures (+ failures 1))])
                              (serve client))))))])
     (do ([i 0 (fx+ i 1)]) ((fx= i clients))
       (let ([s (unix-connect path)])
-        (unix-socket-send s (string->utf8 "a client that leaves\n"))
-        (unix-socket-close! s)))
+        (socket-send s (string->utf8 "a client that leaves\n"))
+        (socket-close! s)))
     (thread-join acceptor)
     (check (> failures 0))
-    (unix-socket-close! server)
+    (socket-close! server)
     (delete-file path)
     (collect-everything)
     (check-equal? before (open-descriptor-count))))
