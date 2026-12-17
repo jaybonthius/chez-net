@@ -291,15 +291,19 @@
 
 (test "socket-send writes a whole large bytevector to a stream; socket-receive reads it in pieces"
   (let-values ([(a b) (unix-socket-pair (unix-socket-type stream))])
+    (socket-send-buffer-size-set! a 8192)
     (let* ([size (* 4 1024 1024)]
            [data (let ([bv (make-bytevector size)])
                    (do ([i 0 (fx+ i 1)]) ((fx= i size) bv) (bytevector-u8-set! bv i (fxand i 255))))]
            [sender (fork-thread (lambda () (socket-send a data) (socket-shutdown-output! a)))]
-           [received (let loop ([pieces '()])
-                       (let ([piece (socket-receive b 65536)])
-                         (if (eof-object? piece)
-                             (apply bytevector-append (reverse pieces))
-                             (loop (cons piece pieces)))))])
+           [received (begin
+                       (check (socket-wait-input b 1))
+                       (check (not (socket-wait-output a 0.1)))
+                       (let loop ([pieces '()])
+                         (let ([piece (socket-receive b 65536)])
+                           (if (eof-object? piece)
+                               (apply bytevector-append (reverse pieces))
+                               (loop (cons piece pieces))))))])
       (thread-join sender)
       (check (bytevector=? data received)))
     (socket-close! a)

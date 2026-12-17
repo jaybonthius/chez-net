@@ -475,6 +475,14 @@
         (poll -1)
         (call-with-wake who s cancel poll)))
 
+  ;; With a full Unix stream buffer Linux can omit POLLOUT after local
+  ;; SHUT_WR or peer SHUT_RD. Only another send will report EPIPE.
+  (define (transfer-wait-deadline s events deadline)
+    (if (and (fx= events pollout) (fx= (socket-family s) af-unix) (eq? (socket-type s) 'stream))
+        (let ([probe (add-duration (current-time 'time-monotonic) (make-time 'time-duration 50000000 0))])
+          (if (and deadline (time<? deadline probe)) deadline probe))
+        deadline))
+
   ;; MSG_DONTWAIT is local to a call. O_NONBLOCK would affect every port
   ;; sharing this connection, including ports in other threads.
   (define (transfer who s events deadline cancel attempt)
@@ -486,7 +494,7 @@
           [(and n (or (socket? n) (fx>= n 0))) n]
           [(fx= errno eintr) (retry)]
           [(would-block? errno)
-           (unless (wait-ready who s events deadline cancel) (system-error who etimedout (list s)))
+           (wait-ready who s events (transfer-wait-deadline s events deadline) cancel)
            (retry)]
           [else (system-error who errno (list s))]))))
 

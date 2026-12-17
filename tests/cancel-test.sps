@@ -34,3 +34,28 @@
         (close-port in)))
     (socket-close! a)
     (socket-close! b)))
+
+(define (blocked-send interrupt)
+  (let-values ([(a b) (unix-socket-pair (unix-socket-type stream))])
+    (socket-send-buffer-size-set! a 8192)
+    (let* ([cancel (make-socket-cancellation)] [result #f]
+           [writer (fork-thread
+                     (lambda ()
+                       (set! result (errno-raised (socket-send a (make-bytevector (* 8 1024 1024) 1) 1 cancel)))))])
+      (check (socket-wait-input b 1))
+      (check (not (socket-wait-output a 0.02)))
+      (interrupt a b cancel)
+      (thread-join writer)
+      (socket-close! a)
+      (socket-close! b)
+      result)))
+
+(test "local output shutdown breaks a Unix send even when the peer never drains the buffer"
+  (check-equal? 'epipe (blocked-send (lambda (a b cancel) (socket-shutdown-output! a)))))
+
+(test "peer input shutdown breaks a Unix send even when the buffer is full"
+  (check-equal? 'epipe (blocked-send (lambda (a b cancel) (socket-shutdown-input! b)))))
+
+(test "a blocked Unix send wakes on cancellation or local close"
+  (check-equal? 'ecanceled (blocked-send (lambda (a b cancel) (socket-cancel! cancel))))
+  (check-equal? 'ecanceled (blocked-send (lambda (a b cancel) (socket-close! a)))))
