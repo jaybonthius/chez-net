@@ -205,8 +205,8 @@
 
   ;; After the first successful sendmsg, a second control message would
   ;; deliver a second set of descriptors. Only the unsent bytes remain.
-  (define (send-payload who s bv address attempt)
-    (let-values ([(n errno) (transfer-result who s pollout #f #f attempt)])
+  (define (send-payload who s bv address events attempt)
+    (let-values ([(n errno) (transfer-result who s events #f #f attempt)])
       (unless n
         (if address (address-error who address errno) (system-error who errno (list s))))
       (when (fx< n (bytevector-length bv))
@@ -217,7 +217,7 @@
     (with-unix who s
       (check-bytevector who bv)
       (let-values ([(sa length) (address->sockaddr who (check-address who address))])
-        (send-payload who s bv address
+        (send-payload who s bv address pollout
           (lambda ()
             (with-locked ([base bv] [dest sa])
               (c-sendto (socket-fd s) base (bytevector-length bv) msg-nosignal dest length)))))))
@@ -262,23 +262,74 @@
       [(s bv descriptors) (send-message s bv descriptors #f)]
       [(s bv descriptors address) (send-message s bv descriptors (check-address 'unix-socket-send-message address))]))
 
-  ;; Darwin compares control length with remaining space before checking
-  ;; for EAGAIN. SO_SNDBUF includes queued bytes, so it distinguishes a
-  ;; full stream from a control message too large to carry even one byte.
+  (define c-kqueue (and stream-control-full-errno (foreign-procedure __errno "kqueue" () int)))
+  (define c-kevent64
+    (and stream-control-full-errno
+         (foreign-procedure __errno "kevent64" (int u8* int u8* int unsigned uptr) int)))
+
+  ;; Darwin can lower SO_SNDLOWAT on a resize and leave it low when the
+  ;; buffer grows again. POLLOUT then says less than the filter's byte count.
+  (define (write-room who s)
+    (let ([change (make-bytevector event-size 0)] [event (make-bytevector event-size)] [queue #f])
+      (bytevector-u64-native-set! change event-ident (socket-fd s))
+      (bytevector-s16-native-set! change event-filter evfilt-write)
+      (bytevector-u16-native-set! change event-flags ev-add)
+      (with-interrupts-disabled
+        (dynamic-wind
+          void
+          (lambda ()
+            (let-values ([(fd errno) (call-retrying-interrupted c-kqueue)])
+              (when (fx< fd 0) (system-error who errno (list s)))
+              (set! queue fd))
+            (let ([errno (mark-cloexec! queue)])
+              (when errno (system-error who errno (list s))))
+            (let-values ([(n errno) (call-retrying-interrupted
+                                      (lambda () (c-kevent64 queue change 1 event 1 kevent-immediate 0)))])
+              (cond
+                [(fx< n 0) (system-error who errno (list s))]
+                [(fxzero? n)
+                 ;; An unconnected socket has no write event. Let sendmsg
+                 ;; distinguish it from a disconnected peer.
+                 (let ([name (make-bytevector sockaddr-size)] [size (make-length-cell sockaddr-size)])
+                   (let-values ([(n errno) (call-retrying-interrupted
+                                             (lambda () (c-getpeername (socket-fd s) name size)))])
+                     (cond
+                       [(fxzero? n) 0]
+                       [(fx= errno enotconn) #f]
+                       [else (system-error who errno (list s))])))]
+                [else
+                 (let ([flags (bytevector-u16-native-ref event event-flags)]
+                       [data (bytevector-s64-native-ref event event-data)])
+                   (cond
+                     [(fxlogtest flags ev-error) (system-error who data (list s))]
+                     [(fxlogtest flags ev-eof) #f]
+                     [else data]))])))
+          (lambda () (when queue (c-close queue) (set! queue #f)))))))
+
+  ;; At equality XNU can enqueue control without a payload byte. A later
+  ;; EAGAIN would not tell us that the descriptors already crossed. Wait
+  ;; on close alone when the write filter would keep signaling too early.
   (define (send-control who s bv address control-size attempt)
-    (define writable-error? #f)
-    (when (fx>= control-size (int-option who (socket-fd s) so-sndbuf))
-      (system-error who stream-control-full-errno (list s)))
-    (send-payload who s bv address
+    (define early-writable? (fx<= (int-option who (socket-fd s) so-sndlowat) control-size))
+    (define measure? early-writable?)
+    (send-payload who s bv address (if early-writable? 0 pollout)
       (lambda ()
-        (let-values ([(n errno) (attempt)])
+        (let* ([capacity (int-option who (socket-fd s) so-sndbuf)]
+               [room (and measure? (write-room who s))])
           (cond
-            [(and (fx< n 0) (fx= errno stream-control-full-errno) (not writable-error?))
-             ;; Space may have opened since sendmsg. A persistent error
-             ;; on a writable socket must not become a retry loop.
-             (set! writable-error? (socket-wait-output s 0))
+            [(and room (fx= capacity control-size)) (values #f stream-control-full-errno)]
+            [(and early-writable? room (fx<= room control-size) (fx< control-size capacity))
              (values #f eagain)]
-            [else (values n errno)])))))
+            [else
+             ;; sendmsg compares control length to the remaining high-water
+             ;; mark. SO_SNDBUF adds queued bytes back while a peer exists.
+             (let-values ([(n errno) (attempt)])
+               (cond
+                 [(and (fx< n 0) (fx= errno stream-control-full-errno)
+                       (fx< control-size capacity) (not (and room (fx> room control-size))))
+                  (set! measure? #t)
+                  (values #f eagain)]
+                 [else (values n errno)]))])))))
 
   (define (send-message s bv descriptors address)
     (define who 'unix-socket-send-message)
@@ -312,7 +363,7 @@
                            (c-sendmsg (socket-fd s) base msg-nosignal)))])
           (if (and stream-control-full-errno (fxpositive? control-size) (eq? (socket-type s) 'stream))
               (send-control who s bv address control-size attempt)
-              (send-payload who s bv address attempt))))))
+              (send-payload who s bv address pollout attempt))))))
 
   (define (control-messages message control-length)
     (let loop ([at control-offset] [fds '()] [credentials #f])

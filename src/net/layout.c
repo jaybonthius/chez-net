@@ -17,6 +17,7 @@
 #include <unistd.h>
 #ifdef __APPLE__
 #include <sys/ucred.h>
+#include <sys/event.h>
 #endif
 
 #define CONSTANT(name, value) printf("(define %s %lld)\n", name, (long long)(value))
@@ -554,8 +555,30 @@ int main(void)
     CONSTANT("scm-rights", SCM_RIGHTS);
 #ifdef __APPLE__
     CONSTANT("stream-control-full-errno", EMSGSIZE);
+    CONSTANT("so-sndlowat", SO_SNDLOWAT);
+    CONSTANT("event-size", sizeof(struct kevent64_s));
+    OFFSET("event-ident", struct kevent64_s, ident);
+    OFFSET("event-filter", struct kevent64_s, filter);
+    OFFSET("event-flags", struct kevent64_s, flags);
+    OFFSET("event-data", struct kevent64_s, data);
+    CONSTANT("evfilt-write", EVFILT_WRITE);
+    CONSTANT("ev-add", EV_ADD);
+    CONSTANT("ev-error", EV_ERROR);
+    CONSTANT("ev-eof", EV_EOF);
+    CONSTANT("kevent-immediate", KEVENT_FLAG_IMMEDIATE);
 #else
     ABSENT("stream-control-full-errno");
+    ABSENT("so-sndlowat");
+    ABSENT("event-size");
+    ABSENT("event-ident");
+    ABSENT("event-filter");
+    ABSENT("event-flags");
+    ABSENT("event-data");
+    ABSENT("evfilt-write");
+    ABSENT("ev-add");
+    ABSENT("ev-error");
+    ABSENT("ev-eof");
+    ABSENT("kevent-immediate");
 #endif
     CONSTANT("msg-trunc", MSG_TRUNC);
     CONSTANT("shut-rd", SHUT_RD);

@@ -180,84 +180,172 @@
     (check (not (socket-wait-input b 0)))
     (for-each socket-close! (list a b))))
 
-;; Linux raises small send buffers to a minimum larger than a rights message.
-(when (memq (machine-type) '(ta6osx tarm64osx))
-  (test "a control message larger than the configured Unix stream buffer fails immediately"
-    (let-values ([(a b) (unix-socket-pair (unix-socket-type stream))])
-      (socket-send-buffer-size-set! a 8)
-      (check-equal? 'emsgsize
-        (errno-raised (unix-socket-send-message a #vu8(1) (list (socket-descriptor b)))))
-      (check (not (socket-wait-input b 0)))
-      (for-each socket-close! (list a b)))))
+(define (with-stream-pair proc)
+  (let-values ([(a b) (unix-socket-pair (unix-socket-type stream))])
+    (dynamic-wind void (lambda () (proc a b))
+      (lambda () (socket-close! a) (socket-close! b)))))
 
-(define (start-message-writer s payload fd)
-  (let* ([failure #f]
-         [writer (fork-thread
-                   (lambda ()
-                     (guard (c [#t (set! failure c)])
-                       (unix-socket-send-message s payload (list fd)))
-                     (socket-shutdown-output! s)))])
-    (lambda ()
-      (thread-join writer)
-      (when failure (raise failure)))))
+(define (with-message-writer s payload fd proc)
+  (with-stream-pair
+    (lambda (notify observer)
+      (let ([writer #f] [failure #f])
+        (define (finish)
+          (thread-join writer)
+          (set! writer #f)
+          (when failure (raise failure)))
+        (dynamic-wind
+          void
+          (lambda ()
+            (set! writer
+              (fork-thread
+                (lambda ()
+                  (socket-send notify #vu8(1))
+                  (guard (c [#t (set! failure c) (socket-close! s)])
+                    (unix-socket-send-message s payload (list fd))
+                    (socket-shutdown-output! s))
+                  (socket-close! notify))))
+            (check-equal? #vu8(1) (socket-receive observer 1 1))
+            (proc finish (lambda (seconds) (socket-wait-input observer seconds))))
+          (lambda ()
+            (when writer
+              (socket-close! s)
+              (thread-join writer)
+              (set! writer #f))))))))
+
+(define close-fd (foreign-procedure "close" (int) int))
+
+(define (check-transfer queued payload a b x y check-writer)
+  (let ([fds '()])
+    (dynamic-wind
+      void
+      (lambda ()
+        (with-message-writer a payload (socket-descriptor x)
+          (lambda (finish done?)
+            (check-writer done?)
+            (let loop ([left queued])
+              (when (positive? left)
+                (let ([part (socket-receive b left 2)])
+                  (check-equal? (make-bytevector (bytevector-length part) 11) part)
+                  (loop (- left (bytevector-length part))))))
+            (let loop ([n 0])
+              (let-values ([(part more) (receive-message b 16384)])
+                (set! fds (append more fds))
+                (cond
+                  [(eof-object? part)
+                   (finish)
+                   (check-equal? (bytevector-length payload) n)
+                   (check-equal? 1 (length fds))]
+                  [else
+                   (check-equal? (make-bytevector (bytevector-length part) 12) part)
+                   (loop (+ n (bytevector-length part)))])))))
+        (let ([adopted (descriptor->unix-socket (car fds))])
+          (set! fds (cdr fds))
+          (dynamic-wind void
+            (lambda ()
+              (socket-send adopted #vu8(13))
+              (check-equal? #vu8(13) (socket-receive y 1 1)))
+            (lambda () (socket-close! adopted)))))
+      (lambda () (for-each close-fd fds) (set! fds '())))))
+
+(define (fill-stream a)
+  (define send (foreign-procedure __errno "send" (int u8* size_t int) ssize_t))
+  (let ([fd (socket-descriptor a)] [prefix (make-bytevector 8192 11)])
+    (assert (fxlogtest o-nonblock (fcntl fd f-getfl 0)))
+    (let fill ([n 0])
+      (let-values ([(sent errno) (send fd prefix (bytevector-length prefix) msg-nosignal)])
+        (cond
+          [(fx> sent 0) (fill (fx+ n sent))]
+          [(memv errno (list eagain ewouldblock)) n]
+          [else (error 'send "could not fill stream" errno)])))))
 
 (test "backpressure delivers one descriptor, one payload and no repeated control message"
-  (define send (foreign-procedure __errno "send" (int u8* size_t int) ssize_t))
-  (let-values ([(a b) (unix-socket-pair (unix-socket-type stream))]
-               [(x y) (unix-socket-pair (unix-socket-type stream))])
-    (socket-send-buffer-size-set! a 8192)
-    (let* ([fd (socket-descriptor a)] [prefix (make-bytevector 8192 11)] [payload (make-bytevector 1048576 12)]
-           [queued (begin
-                     (assert (fxlogtest o-nonblock (fcntl fd f-getfl 0)))
-                     (let fill ([n 0])
-                       (let-values ([(sent errno) (send fd prefix (bytevector-length prefix) msg-nosignal)])
-                         (cond
-                           [(fx> sent 0) (fill (fx+ n sent))]
-                           [(memv errno (list eagain ewouldblock)) n]
-                           [else (error 'send "could not fill stream" errno)]))))]
-           [finish (start-message-writer a payload (socket-descriptor x))])
-      (check (not (socket-wait-output a 0.02)))
-      (let loop ([left queued])
-        (when (positive? left)
-          (let ([part (socket-receive b left 2)])
-            (check-equal? (make-bytevector (bytevector-length part) 11) part)
-            (loop (- left (bytevector-length part))))))
-      (let loop ([n 0] [fds '()])
-        (let-values ([(part more) (receive-message b 16384)])
-          (cond
-            [(eof-object? part)
-             (finish)
-             (check-equal? (bytevector-length payload) n)
-             (check-equal? 1 (length fds))
-             (let ([adopted (descriptor->unix-socket (car fds))])
-               (socket-send adopted #vu8(13))
-               (check-equal? #vu8(13) (socket-receive y 1 1))
-               (socket-close! adopted))]
-            [else
-             (check-equal? (make-bytevector (bytevector-length part) 12) part)
-             (loop (+ n (bytevector-length part)) (append more fds))]))))
-    (for-each socket-close! (list a b x y))))
+  (with-stream-pair
+    (lambda (a b)
+      (with-stream-pair
+        (lambda (x y)
+          (socket-send-buffer-size-set! a 8192)
+          (let ([queued (fill-stream a)])
+            (check (not (socket-wait-output a 0)))
+            (check-transfer queued (make-bytevector 1048576 12) a b x y
+              (lambda (done?) (check (not (done? 0.02)))))))))))
+
+(test "disconnect after filling a stream reports EPIPE rather than a control size error"
+  (with-stream-pair
+    (lambda (a b)
+      (socket-send-buffer-size-set! a 8192)
+      (fill-stream a)
+      (socket-close! b)
+      (check-equal? 'epipe (errno-raised (unix-socket-send-message a #vu8(1) (list (socket-descriptor a))))))))
+
+(test "closing a full stream wakes a pending descriptor send"
+  (with-stream-pair
+    (lambda (a b)
+      (socket-send-buffer-size-set! a 8192)
+      (fill-stream a)
+      (with-message-writer a #vu8(1) (socket-descriptor b)
+        (lambda (finish done?)
+          (check (not (done? 0.02)))
+          (socket-close! a)
+          (check (done? 1))
+          (check-equal? 'ecanceled (errno-raised (finish))))))))
+
+;; Linux raises small send buffers to a minimum larger than a rights message.
+(when (memq (machine-type) '(ta6osx tarm64osx))
+  (let ([rights-size (fx+ cmsg-data-offset 4)])
+    (test "a Unix stream control message needs room for at least one payload byte"
+      (for-each
+        (lambda (capacity)
+          (with-stream-pair
+            (lambda (a b)
+              (socket-send-buffer-size-set! a capacity)
+              (check-equal? 'emsgsize
+                (errno-raised (unix-socket-send-message a #vu8(1) (list (socket-descriptor b)))))
+              (check (not (socket-wait-input b 0))))))
+        (list 8 rights-size)))
+    (test "a resized writable stream may still lack room for control plus one byte"
+      (for-each
+        (lambda (room)
+          (with-stream-pair
+            (lambda (a b)
+              (with-stream-pair
+                (lambda (x y)
+                  (socket-send-buffer-size-set! a 8)
+                  (socket-send-buffer-size-set! a 8192)
+                  (socket-receive-buffer-size-set! b 16384)
+                  (let ([queued (fx- 8192 room)])
+                    (socket-send a (make-bytevector queued 11) 1)
+                    (check (socket-wait-output a 0))
+                    (check-transfer queued #vu8(12) a b x y
+                      (lambda (done?)
+                        (if (fx> room rights-size)
+                            (check (done? 1))
+                            (check (not (done? 0.02))))))))))))
+        (list 8 rights-size (fx+ rights-size 1))))))
 
 (test "descriptors sent with a megabyte on a stream arrive with its first bytes; the rest follows"
-  (let-values ([(a b) (unix-socket-pair (unix-socket-type stream))])
-    (let* ([size (* 1024 1024)]
-           [data (make-bytevector size 42)]
-           [file (open-file-output-port (in-folder "big.txt") (file-options no-fail))]
-           [finish (start-message-writer a data (port-file-descriptor file))])
-      (let-values ([(first fds) (receive-message b size)])
-        (when (eof-object? first) (finish))
-        (let loop ([total (bytevector-length first)])
-          (let ([piece (socket-receive b 65536)])
-            (if (eof-object? piece)
-                (check-equal? size total)
-                (loop (+ total (bytevector-length piece))))))
-        (check-equal? 1 (length fds))
-        (close-port (open-fd-output-port (car fds))))
-      (finish)
-      (close-port file)
-      (delete-file (in-folder "big.txt")))
-    (socket-close! a)
-    (socket-close! b)))
+  (with-stream-pair
+    (lambda (a b)
+      (let* ([path (in-folder "big.txt")] [size (* 1024 1024)] [data (make-bytevector size 42)]
+             [file (open-file-output-port path (file-options no-fail))] [fds '()])
+        (dynamic-wind
+          void
+          (lambda ()
+            (with-message-writer a data (port-file-descriptor file)
+              (lambda (finish done?)
+                (let-values ([(first descriptors) (receive-message b size)])
+                  (set! fds descriptors)
+                  (when (eof-object? first) (finish))
+                  (let loop ([total (bytevector-length first)])
+                    (let ([piece (socket-receive b 65536)])
+                      (if (eof-object? piece)
+                          (begin (finish) (check-equal? size total))
+                          (loop (+ total (bytevector-length piece))))))
+                  (check-equal? 1 (length fds))))))
+          (lambda ()
+            (for-each close-fd fds)
+            (set! fds '())
+            (close-port file)
+            (delete-file path #f)))))))
 
 (test "a datagram may carry descriptors with no bytes; a stream may not"
   (let-values ([(a b) (unix-socket-pair (unix-socket-type datagram))])

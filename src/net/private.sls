@@ -582,7 +582,7 @@
   (define (wait-for-transfer who s events deadline cancel)
     (disable-interrupts)
     (let* ([masked? (fxpositive? (enable-interrupts))]
-           [until (if (or masked? (and (fx= events pollout) (fx= (socket-family s) af-unix)))
+           [until (if (or masked? (fxzero? events) (and (fx= events pollout) (fx= (socket-family s) af-unix)))
                       (let ([probe (add-duration (current-time 'time-monotonic) (make-time 'time-duration 50000000 0))])
                         (if (and deadline (time<? deadline probe)) deadline probe))
                       deadline)])
