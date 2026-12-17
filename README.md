@@ -80,10 +80,12 @@ Bind before listening to set file permissions with `chmod` before a client can c
 | `(unix-socket-address s)`, `(unix-socket-peer-address s)` | the socket's own address and its peer's, `#f` when unnamed |
 | `(unix-socket-peer-credentials s)` | the peer's `unix-credentials` from when it connected or the pair was made: `unix-credentials-pid`, `-uid`, `-gid`. Raises `enotconn` on a socket with no peer, such as a listener or a `datagram` socket given a default address, and on macOS on any `datagram` socket, which has none there |
 | `(unix-socket-pass-credentials? s)`, `(unix-socket-pass-credentials-set! s boolean)` | whether `unix-socket-receive-message` reports each sender's credentials, as `datagram` servers need, since a datagram has no connection to ask; Linux only |
-| `(descriptor->unix-socket descriptor)` | a socket on an open descriptor, such as one received or inherited; the socket owns it from then on and makes it close-on-exec |
+| `(descriptor->unix-socket descriptor)` | Takes ownership of a received or inherited descriptor and makes it close-on-exec. It rejects a nonblocking connection or datagram without taking ownership or changing flags. |
 | `(unix-socket-path-limit)` | the longest path, in bytes, a socket can have: 107 on Linux, 103 on macOS |
 | `(unix-socket-supported? feature)`, `(unix-socket-feature name)` | whether this system has a feature: `seqpacket`, `abstract-names` or `credentials-passing`, each checked when the form is expanded |
 | `unix-socket?`, `unix-message?`, `unix-credentials?` | predicates for Unix sockets, messages and credentials |
+
+Only listeners may use nonblocking descriptors. The first `socket-accept` sets an inherited blocking listener to nonblocking mode, which also affects duplicates. Accepted connections are blocking. Keep shared file status flags unchanged while a socket or its ports are in use.
 
 Linux has every feature. macOS has stream and datagram sockets by path, peer credentials and descriptor passing, but no `seqpacket` sockets, abstract names or credentials passed with each message: there `make-unix-socket` and `unix-socket-pair` raise `eprotonosupport` for `seqpacket`, an abstract name or the empty address raises `eprotonosupport`, and the credentials-passing procedures raise `enoprotoopt`. `unix-socket-supported?` answers ahead. The BSDs are not supported.
 

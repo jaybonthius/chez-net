@@ -13,7 +13,7 @@
           make-socket-error errno-name system-error make-length-cell
           own-descriptor prepare-descriptor! mark-cloexec! new-pair open-socket c-close
           call-closing-on-failure close-dropped-sockets! listening?
-          make-deadline check-deadline wait-ready set-blocking!
+          make-deadline check-deadline wait-ready set-blocking! descriptor-blocking?
           wait-lock wait-for-signal
           with-locked call-retrying-interrupted filled received send-bytes
           int-option set-int-option! get-option c-getsockopt c-strerror
@@ -271,14 +271,20 @@
           (let-values ([(result errno) (c-getsockopt (socket-fd s) sol-socket so-acceptconn value value-length)])
             (and (fx= result 0) (fx= 1 (bytevector-s32-native-ref value 0)))))))
 
+  (define (descriptor-flags who fd)
+    (let-values ([(flags errno) (call-retrying-interrupted (lambda () (c-fcntl fd f-getfl 0)))])
+      (when (fx< flags 0) (system-error who errno (list fd)))
+      flags))
+
+  (define (descriptor-blocking? who fd)
+    (not (fxlogtest (descriptor-flags who fd) o-nonblock)))
+
   (define (set-blocking! who s blocking?)
-    (define (fcntl op arg)
-      (let-values ([(n errno) (call-retrying-interrupted (lambda () (c-fcntl (socket-fd s) op arg)))])
-        (when (fx< n 0) (system-error who errno (list s)))
-        n))
-    (let* ([old (fcntl f-getfl 0)]
+    (let* ([fd (socket-fd s)] [old (descriptor-flags who fd)]
            [flags (if blocking? (fxand old (fxnot o-nonblock)) (fxior old o-nonblock))])
-      (unless (fx= old flags) (fcntl f-setfl flags))
+      (unless (fx= old flags)
+        (let-values ([(n errno) (call-retrying-interrupted (lambda () (c-fcntl fd f-setfl flags)))])
+          (when (fx< n 0) (system-error who errno (list s)))))
       (not (fxlogtest old o-nonblock))))
 
   (define (would-block? errno)

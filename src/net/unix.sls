@@ -166,6 +166,8 @@
 
   (define (unix-socket-connect! s address)
     (with-unix 'unix-socket-connect! s
+      (unless (descriptor-blocking? 'unix-socket-connect! (socket-fd s))
+        (assertion-violation 'unix-socket-connect! "a connection needs a blocking socket" s))
       (let-values ([(sa sa-length) (address->sockaddr 'unix-socket-connect! (check-address 'unix-socket-connect! address))])
         (let-values ([(result errno) (call-retrying-interrupted
                                        (lambda ()
@@ -419,6 +421,17 @@
       (check-passing-credentials 'unix-socket-pass-credentials-set! s)
       (set-int-option! 'unix-socket-pass-credentials-set! s so-passcred (if pass? 1 0))))
 
+  ;; Clearing O_NONBLOCK would affect every other holder. macOS cannot
+  ;; identify Unix listeners with SO_ACCEPTCONN, so an unconnected stream
+  ;; may retain the flag for accept.
+  (define (check-descriptor-mode who fd type)
+    (unless (or (descriptor-blocking? who fd)
+                (and (not (eq? type 'datagram))
+                     (let-values ([(n errno) (c-getpeername fd (make-bytevector sockaddr-size)
+                                               (make-length-cell sockaddr-size))])
+                       (and (fx< n 0) (fx= errno enotconn)))))
+      (assertion-violation who "a connection or datagram needs a blocking descriptor" fd)))
+
   ;; The family is read from the socket's own address: macOS has no
   ;; SO_DOMAIN.
   (define (descriptor->unix-socket fd)
@@ -429,6 +442,7 @@
     (let ([type (code->type (int-option who fd so-type))])
       (unless type
         (assertion-violation who "not a stream, datagram or seqpacket socket" fd))
+      (check-descriptor-mode who fd type)
       (let ([error (or (mark-cloexec! fd) (prepare-descriptor! fd))])
         (when error (system-error who error (list fd))))
       (close-dropped-sockets!)

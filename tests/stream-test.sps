@@ -505,6 +505,33 @@
       (socket-close! second))
     (delete-file path)))
 
+(test "rejecting a nonblocking connection leaves ownership and shared file flags with its caller"
+  (for-each
+    (lambda (type)
+      (let-values ([(a b) (unix-socket-pair type)])
+        (let* ([original (socket-descriptor a)] [fd ((foreign-procedure "dup" (int) int) original)]
+               [flags (fxior (fcntl fd f-getfl 0) o-nonblock)])
+          (check-equal? 0 (fcntl fd f-setfl flags))
+          (check-raises assertion-violation? (descriptor->unix-socket fd))
+          (check-equal? flags (fcntl original f-getfl 0))
+          (check-equal? flags (fcntl fd f-getfl 0))
+          (check (not (close-on-exec? fd)))
+          (check-equal? 0 ((foreign-procedure "close" (int) int) fd)))
+        (for-each socket-close! (list a b))))
+    '(stream datagram)))
+
+(test "an inherited nonblocking listener stays nonblocking and yields blocking connections"
+  (let* ([path (in-folder "nonblocking")] [original (unix-listen path)]
+         [fd ((foreign-procedure "dup" (int) int) (socket-descriptor original))]
+         [server (descriptor->unix-socket fd)])
+    (check-raises assertion-violation? (unix-socket-connect! server path))
+    (check-equal? 'etimedout (errno-raised (socket-accept server 0.01)))
+    (let* ([client (unix-connect path)] [served (socket-accept server 2)])
+      (check (fxlogtest o-nonblock (fcntl (socket-descriptor original) f-getfl 0)))
+      (check (not (fxlogtest o-nonblock (fcntl (socket-descriptor served) f-getfl 0))))
+      (for-each socket-close! (list original server client served)))
+    (delete-file path)))
+
 (test "an inherited blocking listener accepts with a deadline and returns blocking connections"
   (let* ([path (in-folder "adopted")] [original (unix-listen path)]
          [fd ((foreign-procedure "dup" (int) int) (socket-descriptor original))])
