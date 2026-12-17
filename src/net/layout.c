@@ -539,6 +539,11 @@ int main(void)
     CONSTANT("so-type", SO_TYPE);
     CONSTANT("so-acceptconn", SO_ACCEPTCONN);
     CONSTANT("so-sndbuf", SO_SNDBUF);
+#ifdef __APPLE__
+    CONSTANT("stream-send-low-water", SO_SNDLOWAT);
+#else
+    ABSENT("stream-send-low-water");
+#endif
     CONSTANT("so-rcvbuf", SO_RCVBUF);
     CONSTANT("scm-rights", SCM_RIGHTS);
     CONSTANT("msg-trunc", MSG_TRUNC);

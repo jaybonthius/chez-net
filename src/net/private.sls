@@ -206,13 +206,21 @@
     (let-values ([(n errno) (call-retrying-interrupted (lambda () (c-fcntl fd f-setfd fd-cloexec)))])
       (and (fx< n 0) errno)))
 
+  ;; Darwin inherits SO_NOSIGPIPE from the listener and refuses to set
+  ;; options after disconnect, even if the peer closed before accept.
   (define (prepare-descriptor! fd)
     (and so-nosigpipe
-         (let ([one (make-bytevector 4)])
-           (bytevector-s32-native-set! one 0 1)
+         (let ([value (make-bytevector 4)] [size (make-length-cell 4)])
            (let-values ([(n errno) (call-retrying-interrupted
-                                     (lambda () (c-setsockopt fd sol-socket so-nosigpipe one 4)))])
-             (and (fx< n 0) errno)))))
+                                     (lambda () (c-getsockopt fd sol-socket so-nosigpipe value size)))])
+             (cond
+               [(fx< n 0) errno]
+               [(not (fxzero? (bytevector-s32-native-ref value 0))) #f]
+               [else
+                (bytevector-s32-native-set! value 0 1)
+                (let-values ([(n errno) (call-retrying-interrupted
+                                          (lambda () (c-setsockopt fd sol-socket so-nosigpipe value 4)))])
+                  (and (fx< n 0) errno))])))))
 
   (define (new-descriptor-error fd)
     (or (and (not sock-cloexec) (mark-cloexec! fd)) (prepare-descriptor! fd)))
@@ -353,14 +361,31 @@
       [(s b-mode) (socket-output-port s b-mode #f)]
       [(s b-mode transcoder) (open-port 'socket-output-port open-fd-output-port s b-mode transcoder)]))
 
+  ;; Darwin's send-buffer wait ignores MSG_DONTWAIT. With one writer,
+  ;; POLLOUT guarantees room for the low-water mark, not the whole write.
+  (define (wait-to-send who s deadline cancel)
+    (unless (poll-until who s pollout -1 (current-time 'time-monotonic))
+      ;; An unconnected stream may never poll writable. Let send report
+      ;; ENOTCONN or, if the peer disconnected, EPIPE.
+      (let-values ([(n errno) (c-getpeername (socket-fd s) (make-bytevector address-size)
+                                (make-length-cell address-size))])
+        (cond
+          [(fxzero? n) (wait-ready who s pollout deadline cancel)]
+          [(not (fx= errno enotconn)) (system-error who errno (list s))])))
+    (check-stop who s cancel)
+    (check-deadline who deadline cancel))
+
   (define (send-bytes who s bv start deadline cancel)
-    (let ([count (bytevector-length bv)])
+    (let ([count (bytevector-length bv)]
+          [limit (and stream-send-low-water (eq? (socket-type s) 'stream)
+                      (int-option who (socket-fd s) stream-send-low-water))])
       (let loop ([sent start])
-        (let ([n (transfer who s pollout deadline cancel
-                   (lambda ()
-                     (with-locked ([base bv])
-                       (c-sendto (socket-fd s) (+ base sent) (fx- count sent)
-                         (fxior msg-nosignal msg-dontwait) 0 0))))])
+        (let* ([left (fx- count sent)] [size (if limit (fxmin limit left) left)]
+               [n (transfer who s pollout deadline cancel
+                    (lambda ()
+                      (when (and limit (fxpositive? size)) (wait-to-send who s deadline cancel))
+                      (with-locked ([base bv])
+                        (c-sendto (socket-fd s) (+ base sent) size (fxior msg-nosignal msg-dontwait) 0 0))))])
           (when (fx< (fx+ sent n) count)
             (when (fxzero? n) (system-error who epipe (list s)))
             (loop (fx+ sent n)))))))

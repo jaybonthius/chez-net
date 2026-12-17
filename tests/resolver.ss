@@ -61,12 +61,13 @@
   (allow (+ lookup-limit 1))
   (let* ([server (tcp-listen "127.0.0.1" 0)]
          [n (let-values ([(host n) (tcp-socket-address server)]) n)]
-         [reserved (tcp-bind "::1" n)]
-         [client (tcp-connect "localhost" n 2)]
-         [served (socket-accept server 1)])
-    (socket-send client #vu8(5))
-    (check-equal? #vu8(5) (socket-receive served 1 1))
-    (for-each socket-close! (list served client reserved server)))
+         [reserved (tcp-bind "::1" n)])
+    (socket-close! reserved)
+    (check-equal? 'econnrefused (errno-raised (tcp-connect "::1" n 2)))
+    (let* ([client (tcp-connect "localhost" n 2)] [served (socket-accept server 1)])
+      (socket-send client #vu8(5))
+      (check-equal? #vu8(5) (socket-receive served 1 1))
+      (for-each socket-close! (list served client server))))
   (await (+ lookup-limit 1) (+ lookup-limit 1)))
 
 (test "a stalled system lookup cannot keep the process alive"

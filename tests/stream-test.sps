@@ -329,10 +329,20 @@
     (socket-close! a)
     (socket-close! b)))
 
+(define (fill-send-buffer s)
+  (let ([chunk (make-bytevector 512 1)])
+    (let loop ([sent 0])
+      (cond
+        [(and (fx< sent 10000000) (socket-wait-output s 0))
+         (socket-send s chunk 1)
+         (loop (fx+ sent (bytevector-length chunk)))]
+        [else sent]))))
+
 (test "socket-send writes a whole large bytevector to a stream; socket-receive reads it in pieces"
   (let-values ([(a b) (unix-socket-pair (unix-socket-type stream))])
     (socket-send-buffer-size-set! a 8192)
-    (let* ([size (* 4 1024 1024)]
+    (let* ([prefix (make-bytevector (fill-send-buffer a) 1)]
+           [size (* 4 1024 1024)]
            [data (let ([bv (make-bytevector size)])
                    (do ([i 0 (fx+ i 1)]) ((fx= i size) bv) (bytevector-u8-set! bv i (fxand i 255))))]
            [sender (fork-thread (lambda () (socket-send a data) (socket-shutdown-output! a)))]
@@ -345,7 +355,7 @@
                                (apply bytevector-append (reverse pieces))
                                (loop (cons piece pieces))))))])
       (thread-join sender)
-      (check (bytevector=? data received)))
+      (check (bytevector=? (bytevector-append prefix data) received)))
     (socket-close! a)
     (socket-close! b)))
 
@@ -443,10 +453,7 @@
   (let-values ([(a b) (unix-socket-pair (unix-socket-type stream))])
     (check-equal? #t (socket-wait-output a 0))
     (socket-send-buffer-size-set! a 4096)
-    (let loop ([sent 0])
-      (when (and (< sent 10000000) (socket-wait-output a 0))
-        (socket-send a (make-bytevector 512 1))
-        (loop (+ sent 512))))
+    (check (positive? (fill-send-buffer a)))
     (check-equal? #f (socket-wait-output a 0.05))
     (let loop ()
       (when (socket-wait-input b 0)

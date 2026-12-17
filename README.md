@@ -54,13 +54,15 @@ Up to eight threads call `getaddrinfo` at once. A canceled or timed-out caller l
 
 A failed call raises `&socket-error`, a subtype of `&i/o`. `socket-error?` recognizes it. `socket-error-errno` gives a symbol such as `econnrefused`, `epipe`, `eai-noname`, `etimedout` or `ecanceled`. Unix address failures also carry an R6RS file condition naming the address. Bad arguments and use after close raise `&assertion`.
 
-Use one reader and one writer. A port belongs to one thread at a time. Blocked operations allow other threads to run and collect. The library retries interrupted transfers and waits. Socket sends suppress `SIGPIPE`; Chez ignores it by default for port writes. Descriptors are close-on-exec. On macOS, setting that flag after creation leaves a window for a concurrent `exec`.
+Use one reader and one writer per connection, including its ports and descriptor copies. On macOS a stream write relies on the room reported by the system remaining available until that writer sends. A port belongs to one thread at a time. Blocked operations allow other threads to run and collect. The library retries interrupted transfers and waits. Socket sends suppress `SIGPIPE`; Chez ignores it by default for port writes. Descriptors are close-on-exec. On macOS, setting that flag after creation leaves a window for a concurrent `exec`.
 
 Each port owns a copy of the descriptor. Closing one holder leaves the others open. Use shutdown to interrupt port I/O, then close the ports and socket. A failed flush leaves data buffered; `clear-output-port` before closing prevents another failed flush and a leaked descriptor. Chez closes dropped ports on collection; the library drains dropped sockets when it next makes one.
 
 ## Unix-domain sockets
 
 An address is a file path string or a bytevector of raw path bytes. A leading zero byte denotes a Linux abstract name, which makes no file. Reading an address gives a string for a UTF-8 path, a bytevector otherwise, or `#f` when unnamed. Closing leaves the socket file in place. Its owner removes it with `delete-file`. A refused connection does not prove the path is a stale socket: it can also name a regular file or a server between bind and listen.
+
+A peer shutting down its input need not wake a blocked Unix stream writer. Linux reports `epipe`. On macOS, use a deadline or cancellation token rather than relying on the peer’s read shutdown to interrupt the write.
 
 Bind before listening to set file permissions with `chmod` before a client can connect. A Unix connect can block on a full backlog until the listener accepts or closes. It has no timeout or cancellation argument: Linux reports `EAGAIN` rather than a pending connection that can be polled.
 

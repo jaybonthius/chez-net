@@ -29,9 +29,21 @@
         (for-each socket-close! (list served client server))))
     '("127.0.0.1" "::1")))
 
-(test "a bound socket does not accept until listen; a refused connection names the endpoint"
+(test "a released loopback port refuses a connection and names the endpoint"
+  (for-each
+    (lambda (host)
+      (let* ([server (tcp-bind host 0)] [n (port server)])
+        (socket-close! server)
+        (let ([c (guard (c [(socket-error? c) c]) (tcp-connect host n 2))])
+          (check-equal? 'econnrefused (socket-error-errno c))
+          (check-equal? (list host n) (condition-irritants c)))))
+    '("127.0.0.1" "::1")))
+
+(test "a bound socket does not accept until listen"
   (let* ([server (tcp-bind "localhost" 0 2)] [n (port server)] [host (car (local server))])
-    (check-equal? 'econnrefused (errno-raised (tcp-connect host n 2)))
+    ;; Darwin drops SYNs for an existing TCP endpoint in the CLOSED state.
+    (check-equal? (if (memq (machine-type) '(ta6osx tarm64osx)) 'etimedout 'econnrefused)
+      (errno-raised (tcp-connect host n 2)))
     (socket-listen! server 2)
     (let* ([client (tcp-connect "localhost" n 2)] [served (socket-accept server 2)])
       (check-equal? (local server) (peer client))
@@ -93,6 +105,25 @@
       (socket-send served #vu8(4) 1)
       (check-equal? #vu8(4) (socket-receive client 1 1))
       (for-each socket-close! (list client served server)))))
+
+(test "a timed-out TCP send leaves its port blocking and the transferred prefix intact"
+  (let* ([server (tcp-listen "127.0.0.1" 0)] [client (tcp-connect "127.0.0.1" (port server))]
+         [served (socket-accept server)] [out (socket-output-port client)]
+         [in (socket-input-port served)] [data (make-bytevector (* 8 1024 1024) 23)])
+    (socket-send-buffer-size-set! client 8192)
+    (socket-receive-buffer-size-set! served 8192)
+    (check-equal? 'etimedout (errno-raised (socket-send client data 0.1)))
+    (let ()
+      (include "build/net/layout.ss")
+      (define fcntl (foreign-procedure (__varargs_after 2) "fcntl" (int int int) int))
+      (check (not (fxlogtest (fcntl (port-file-descriptor out) f-getfl 0) o-nonblock))))
+    (socket-shutdown-output! client)
+    (let ([prefix (get-bytevector-all in)])
+      (check (< 0 (bytevector-length prefix) (bytevector-length data)))
+      (check-equal? (make-bytevector (bytevector-length prefix) 23) prefix))
+    (close-port in)
+    (close-port out)
+    (for-each socket-close! (list client served server))))
 
 (test "cancellation wakes a blocked write and concurrent waits sharing its token"
   (let* ([server (tcp-listen "127.0.0.1" 0)] [client (tcp-connect "127.0.0.1" (port server))]
