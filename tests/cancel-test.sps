@@ -250,3 +250,21 @@
 
 (test "full shutdown returns EOF to a blocked datagram port"
   (check-datagram-port-shutdown socket-shutdown!))
+
+(test "direct datagram reads preserve queued bytes and return an empty bytevector after local shutdown"
+  (for-each
+    (lambda (shutdown)
+      (let-values ([(a b) (unix-socket-pair (unix-socket-type datagram))])
+        (dynamic-wind
+          void
+          (lambda ()
+            (socket-send b #vu8())
+            (check-equal? #vu8() (socket-receive a 16 1))
+            ;; Linux retains queued datagrams across read shutdown. Darwin flushes them.
+            (when (memq (machine-type) '(ta6le tarm64le)) (socket-send b #vu8(7)))
+            (shutdown a)
+            (when (memq (machine-type) '(ta6le tarm64le))
+              (check-equal? #vu8(7) (socket-receive a 16 1)))
+            (check-equal? #vu8() (socket-receive a 16 0.1)))
+          (lambda () (socket-close! a) (socket-close! b)))))
+    (list socket-shutdown-input! socket-shutdown!)))

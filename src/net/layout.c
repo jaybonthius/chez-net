@@ -532,6 +532,12 @@ int main(void)
     CONSTANT("poll-size", sizeof(struct pollfd));
     OFFSET("poll-fd", struct pollfd, fd);
     OFFSET("poll-events", struct pollfd, events);
+    OFFSET("poll-revents", struct pollfd, revents);
+#ifdef __linux__
+    CONSTANT("pollrdhup", POLLRDHUP);
+#else
+    ABSENT("pollrdhup");
+#endif
     CONSTANT("af-unix", AF_UNIX);
     CONSTANT("sock-stream", SOCK_STREAM);
     CONSTANT("sock-dgram", SOCK_DGRAM);

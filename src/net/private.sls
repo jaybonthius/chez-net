@@ -445,11 +445,31 @@
         (eof-object)
         (filled bv n)))
 
+  (define (datagram-input-shut? who s)
+    (let ([fds (make-bytevector poll-size 0)])
+      (bytevector-s32-native-set! fds poll-fd (socket-fd s))
+      (bytevector-s16-native-set! fds poll-events pollrdhup)
+      (let-values ([(n errno) (call-retrying-interrupted
+                                (lambda () (with-locked ([base fds]) (c-poll base 1 0))))])
+        (when (fx< n 0) (system-error who errno (list s)))
+        (fxlogtest (bytevector-s16-native-ref fds poll-revents) pollrdhup))))
+
   (define (receive-bytes who s bv start count flags deadline cancel)
+    (define (receive flags)
+      (with-locked ([base bv])
+        (c-recvfrom (socket-fd s) (+ base start) count flags 0 0)))
     (transfer who s pollin deadline cancel
       (lambda ()
-        (with-locked ([base bv])
-          (c-recvfrom (socket-fd s) (+ base start) count flags 0 0)))))
+        (let-values ([(n errno) (receive flags)])
+          ;; Linux can report POLLIN forever after shutdown but return EAGAIN.
+          ;; A final receive then cannot block and still honors queued data.
+          (cond
+            [(and (fx< n 0) (would-block? errno) pollrdhup (eq? (socket-type s) 'datagram)
+                  (datagram-input-shut? who s))
+             (check-stop who s cancel)
+             (check-deadline who deadline cancel)
+             (receive 0)]
+            [else (values n errno)])))))
 
   (define socket-receive
     (case-lambda
