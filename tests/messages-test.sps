@@ -172,6 +172,35 @@
     (socket-close! a)
     (socket-close! b)))
 
+(test "descriptor passing preserves size errors on oversized datagrams"
+  (let-values ([(a b) (unix-socket-pair (unix-socket-type datagram))])
+    (socket-send-buffer-size-set! a 8192)
+    (check-equal? 'emsgsize
+      (errno-raised (unix-socket-send-message a (make-bytevector 65536 1) (list (socket-descriptor b)))))
+    (check (not (socket-wait-input b 0)))
+    (for-each socket-close! (list a b))))
+
+;; Linux raises small send buffers to a minimum larger than a rights message.
+(when (memq (machine-type) '(ta6osx tarm64osx))
+  (test "a control message larger than the configured Unix stream buffer fails immediately"
+    (let-values ([(a b) (unix-socket-pair (unix-socket-type stream))])
+      (socket-send-buffer-size-set! a 8)
+      (check-equal? 'emsgsize
+        (errno-raised (unix-socket-send-message a #vu8(1) (list (socket-descriptor b)))))
+      (check (not (socket-wait-input b 0)))
+      (for-each socket-close! (list a b)))))
+
+(define (start-message-writer s payload fd)
+  (let* ([failure #f]
+         [writer (fork-thread
+                   (lambda ()
+                     (guard (c [#t (set! failure c)])
+                       (unix-socket-send-message s payload (list fd)))
+                     (socket-shutdown-output! s)))])
+    (lambda ()
+      (thread-join writer)
+      (when failure (raise failure)))))
+
 (test "backpressure delivers one descriptor, one payload and no repeated control message"
   (define send (foreign-procedure __errno "send" (int u8* size_t int) ssize_t))
   (let-values ([(a b) (unix-socket-pair (unix-socket-type stream))]
@@ -186,10 +215,7 @@
                            [(fx> sent 0) (fill (fx+ n sent))]
                            [(memv errno (list eagain ewouldblock)) n]
                            [else (error 'send "could not fill stream" errno)]))))]
-           [writer (fork-thread
-                     (lambda ()
-                       (unix-socket-send-message a payload (list (socket-descriptor x)))
-                       (socket-shutdown-output! a)))])
+           [finish (start-message-writer a payload (socket-descriptor x))])
       (check (not (socket-wait-output a 0.02)))
       (let loop ([left queued])
         (when (positive? left)
@@ -200,6 +226,7 @@
         (let-values ([(part more) (receive-message b 16384)])
           (cond
             [(eof-object? part)
+             (finish)
              (check-equal? (bytevector-length payload) n)
              (check-equal? 1 (length fds))
              (let ([adopted (descriptor->unix-socket (car fds))])
@@ -208,8 +235,7 @@
                (socket-close! adopted))]
             [else
              (check-equal? (make-bytevector (bytevector-length part) 12) part)
-             (loop (+ n (bytevector-length part)) (append more fds))])))
-      (thread-join writer))
+             (loop (+ n (bytevector-length part)) (append more fds))]))))
     (for-each socket-close! (list a b x y))))
 
 (test "descriptors sent with a megabyte on a stream arrive with its first bytes; the rest follows"
@@ -217,11 +243,9 @@
     (let* ([size (* 1024 1024)]
            [data (make-bytevector size 42)]
            [file (open-file-output-port (in-folder "big.txt") (file-options no-fail))]
-           [sender (fork-thread
-                     (lambda ()
-                       (unix-socket-send-message a data (list (port-file-descriptor file)))
-                       (socket-shutdown-output! a)))])
+           [finish (start-message-writer a data (port-file-descriptor file))])
       (let-values ([(first fds) (receive-message b size)])
+        (when (eof-object? first) (finish))
         (let loop ([total (bytevector-length first)])
           (let ([piece (socket-receive b 65536)])
             (if (eof-object? piece)
@@ -229,7 +253,7 @@
                 (loop (+ total (bytevector-length piece))))))
         (check-equal? 1 (length fds))
         (close-port (open-fd-output-port (car fds))))
-      (thread-join sender)
+      (finish)
       (close-port file)
       (delete-file (in-folder "big.txt")))
     (socket-close! a)

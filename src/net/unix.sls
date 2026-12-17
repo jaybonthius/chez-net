@@ -262,6 +262,24 @@
       [(s bv descriptors) (send-message s bv descriptors #f)]
       [(s bv descriptors address) (send-message s bv descriptors (check-address 'unix-socket-send-message address))]))
 
+  ;; Darwin compares control length with remaining space before checking
+  ;; for EAGAIN. SO_SNDBUF includes queued bytes, so it distinguishes a
+  ;; full stream from a control message too large to carry even one byte.
+  (define (send-control who s bv address control-size attempt)
+    (define writable-error? #f)
+    (when (fx>= control-size (int-option who (socket-fd s) so-sndbuf))
+      (system-error who stream-control-full-errno (list s)))
+    (send-payload who s bv address
+      (lambda ()
+        (let-values ([(n errno) (attempt)])
+          (cond
+            [(and (fx< n 0) (fx= errno stream-control-full-errno) (not writable-error?))
+             ;; Space may have opened since sendmsg. A persistent error
+             ;; on a writable socket must not become a retry loop.
+             (set! writable-error? (socket-wait-output s 0))
+             (values #f eagain)]
+            [else (values n errno)])))))
+
   (define (send-message s bv descriptors address)
     (define who 'unix-socket-send-message)
     (with-unix who s
@@ -288,11 +306,13 @@
               (unless (null? fds)
                 (bytevector-s32-native-set! message at (car fds))
                 (loop (cdr fds) (fx+ at 4))))))
-        (send-payload who s bv address
-          (lambda ()
-            (with-locked ([base message] [data-address bv])
-              (fill-message! base data-address (bytevector-length bv) control-size sa-length)
-              (c-sendmsg (socket-fd s) base msg-nosignal)))))))
+        (let ([attempt (lambda ()
+                         (with-locked ([base message] [data-address bv])
+                           (fill-message! base data-address (bytevector-length bv) control-size sa-length)
+                           (c-sendmsg (socket-fd s) base msg-nosignal)))])
+          (if (and stream-control-full-errno (fxpositive? control-size) (eq? (socket-type s) 'stream))
+              (send-control who s bv address control-size attempt)
+              (send-payload who s bv address attempt))))))
 
   (define (control-messages message control-length)
     (let loop ([at control-offset] [fds '()] [credentials #f])

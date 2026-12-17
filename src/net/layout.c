@@ -546,6 +546,11 @@ int main(void)
     CONSTANT("timeval-usec-size", sizeof(((struct timeval *)0)->tv_usec));
     CONSTANT("so-rcvbuf", SO_RCVBUF);
     CONSTANT("scm-rights", SCM_RIGHTS);
+#ifdef __APPLE__
+    CONSTANT("stream-control-full-errno", EMSGSIZE);
+#else
+    ABSENT("stream-control-full-errno");
+#endif
     CONSTANT("msg-trunc", MSG_TRUNC);
     CONSTANT("shut-rd", SHUT_RD);
     CONSTANT("shut-wr", SHUT_WR);
